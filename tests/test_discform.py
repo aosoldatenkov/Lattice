@@ -1,6 +1,8 @@
 """Tests of lattice.discform, partly against the brute-force discriminant forms of
 _discriminant_forms.py."""
 from collections import Counter
+import math
+import numpy as np
 from itertools import product
 import flint as fl
 import pytest
@@ -90,6 +92,45 @@ def test_iter_max_isospaces():
     rest = list(it)
     assert sorted([first] + rest, key=sorted) == D.list_max_isospaces() and len(rest) + 1 == 2295
     assert list(DiscForm(A_lat(2)).iter_max_isospaces()) == []
+
+
+@pytest.mark.parametrize("L, order", [
+    (E_lat(8), 1), (A_lat(1), 1), (A_lat(2), 2), (D_lat(4), 6), (D_lat(5), 2), (U_lat(2), 2),
+    (Lattice(1, [[3]]), 2), (A_lat(1) * 4, 24), (A_lat(2) * 2, 8), (U_lat(3), 4),
+    (U_lat() + D_lat(20)(-1), 6),
+])
+def test_automorphisms_order(L, order):
+    """|O(q)|: S_3 on the three classes of q = 1 of D_4 and D_20, S_4 on the elements of q = 1/2 of A_1^4, the
+    orthogonal groups of the anisotropic (A_2^2) and hyperbolic (U(3)) planes over F_3, of orders 8 and 4."""
+    assert len(DiscForm(L).automorphisms()) == order
+
+
+@pytest.mark.parametrize("A", [A for A in SAMPLES if Lattice(len(A), A).disc <= 64])
+def test_automorphisms_preserve_form(A):
+    """Each element of O(A_L) is a bijection preserving q (mod 2Z for even L) and b, and the identity is one."""
+    L = Lattice(len(A), A)
+    D = DiscForm(L)
+    m = len(D.ord)
+    if m == 0:
+        assert [U.shape for U in D.automorphisms()] == [(0, 0)]
+        return
+    i0 = L.rank - m
+    N = math.lcm(1, *[int(D.A[i0 + i, i0 + j].denom()) for i in range(m) for j in range(m)])
+    B = np.array([[int(D.A[i0 + i, i0 + j] * N) for j in range(m)] for i in range(m)], dtype=object).reshape(m, m)
+    E = np.array(list(product(*[range(d) for d in D.ord])), dtype=object).reshape(-1, m)
+    ords = np.array(D.ord, dtype=object)
+
+    def form(X):
+        """N b(u, v) mod N off the diagonal, N q(u) mod 2N (mod N for odd L) on it."""
+        G = X @ B @ X.T
+        diag = np.diag(G) % (2 * N if D.even else N)
+        return (G % N).tolist(), diag.tolist()
+    autos = D.automorphisms()
+    assert any((U == np.eye(m, dtype=int)).all() for U in autos)
+    for U in autos:
+        image = (E @ U) % ords
+        assert len({tuple(r) for r in image.tolist()}) == len(E)
+        assert form(image) == form(E)
 
 
 def test_overlattice_requires_orthogonal_elements():
@@ -182,3 +223,72 @@ def test_max_isospaces(A):
         assert M.rank == L.rank and M.signature == L.signature
         assert M.disc * (len(S) + 1) ** 2 == L.disc
         assert DiscForm(M).list_iso() == []
+
+
+EVEN = [A for A in SAMPLES if not Lattice(len(A), A).parity]
+
+
+@pytest.mark.parametrize("A", EVEN)
+def test_quadratic_form(A):
+    """Aq and q: q(u) = (x, x) mod 2 for a lift x of u to L^∨, b(u, v) = (x, y) mod 1; Aq agrees with Ared off the
+    diagonal and mod 1 on it; the q-isotropic elements are those with (x, x) even."""
+    D = DiscForm(Lattice(len(A), A))
+    m = len(D.ord)
+    for i in range(m):
+        for j in range(m):
+            assert (D.Aq[i, j] - D.Ared[i, j]).denom() == 1 and (0 <= D.Aq[i, j] < (2 if i == j else 1))
+    for u in group(D):
+        x = element(D, u)
+        value = (x * D.A * x.transpose())[0, 0]
+        assert D.q(u) == fl.fmpq(value.numer() % (2 * value.denom()), value.denom())
+        assert D.b(u, u) == fl.fmpq(value.numer() % value.denom(), value.denom())
+    iso_q = D.list_iso("q")
+    assert D.iso_q is iso_q
+    assert iso_q == [list(u) for u in group(D) if any(u) and D.q(u) == 0]
+    assert set(map(tuple, iso_q)) <= set(map(tuple, D.list_iso()))
+
+
+@pytest.mark.parametrize("A", EVEN)
+def test_max_isospaces_q(A):
+    """The maximal q-isotropic subgroups: subgroups, giving even overlattices without even overlattices (q_M
+    anisotropic), and all the maximal ones (checked by brute force on small groups)."""
+    L = Lattice(len(A), A)
+    D = DiscForm(L)
+    spaces = D.list_max_isospaces("q")
+    iso = D.iso_q
+    for S in spaces:
+        elems = {tuple(iso[i]) for i in S} | {tuple([0] * len(D.ord))}
+        assert all(tuple((x + y) % d for x, y, d in zip(u, v, D.ord)) in elems for u in elems for v in elems)
+        M, E = D.overlattice(S, embedding=True, form="q")
+        assert not M.parity and M.disc * (len(S) + 1) ** 2 == L.disc
+        assert DiscForm(M).list_iso("q") == []
+    if len(iso) <= 12:
+        vecs = [element(D, u) for u in iso]
+        d = len(iso)
+        orth = [[(vecs[i] * D.A * vecs[j].transpose())[0, 0].denom() == 1 for j in range(d)] for i in range(d)]
+        cliques = [S for S in range(1, 2 ** d)
+                   if all(orth[i][j] for i in range(d) for j in range(d) if S >> i & 1 and S >> j & 1)]
+        maximal = [S for S in cliques if not any(T != S and T & S == S for T in cliques)]
+        assert sorted(sorted(S) for S in spaces) == sorted(sorted(i for i in range(d) if S >> i & 1) for S in maximal)
+
+
+def test_even_overlattice_missed_by_b():
+    """A_1^4: the even overlattice D_4 = A_1^4 + <(1, 1, 1, 1)> is maximal for q, but its subgroup lies in the
+    larger b-isotropic subgroups of the (odd) Z^4."""
+    D = DiscForm(A_lat(1) * 4)
+    assert all(D.overlattice(S).parity for S in D.list_max_isospaces())
+    spaces = D.list_max_isospaces("q")
+    assert [[D.iso_q[i] for i in S] for S in spaces] == [[[1, 1, 1, 1]]]
+    M = D.overlattice(spaces[0], form="q")
+    assert not M.parity and M.disc == 4 and Genus(M) == Genus(D_lat(4))
+    with pytest.raises(ValueError):
+        DiscForm(Lattice(1, [[3]])).list_iso("q")
+
+
+@pytest.mark.parametrize("n", [8, 16])
+def test_d_n_even_overlattices(n):
+    """D_n, n = 0 mod 8: the even overlattices are the two given by the spinor classes (E_8, D_16^+)."""
+    D = DiscForm(D_lat(n))
+    spaces = D.list_max_isospaces("q")
+    assert len(spaces) == 2
+    assert all(D.overlattice(S, form="q").disc == 1 and not D.overlattice(S, form="q").parity for S in spaces)
