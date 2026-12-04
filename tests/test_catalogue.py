@@ -12,7 +12,9 @@ import pytest
 from lattice._matrix import imat, imat_diag, imat2flz
 from lattice.lattice import Lattice
 from lattice.catalogue import (A_lat, B_lat, C_lat, D_lat, E_lat, U_lat, I_lat, II_lat_n_1, Leech_lat,
-                               Leech_lat_alt, E_lat_test)
+                               Leech_lat_alt, E_lat_test, A_base, B_base, C_base, D_base, E_base,
+                               _A_roots, _B_roots, _C_roots, _D_roots)
+import math
 from lattice import fp_search_cpp
 
 
@@ -119,3 +121,54 @@ def test_invalid_rank(make, arg):
 def test_invalid_signature(p, q):
     with pytest.raises(ValueError):
         I_lat(p, q)
+
+
+def check_base(L, x):
+    """x is a primitive integer vector in the interior of the standard chamber of L: (x, e_i) > 0
+    for the basis vectors e_i (the simple roots)."""
+    assert len(x) == L.rank and all(type(t) is int for t in x)
+    assert math.gcd(*x) == 1
+    products = (imat(x) @ L.A).tolist()
+    assert all(p > 0 for p in products)
+    return products
+
+
+def positive_multiple(u, v):
+    """u is a positive rational multiple of v (integer vectors)."""
+    u, v = [int(t) for t in u], [int(t) for t in v]
+    i = next(i for i, t in enumerate(v) if t != 0)
+    return u[i] * v[i] > 0 and all(u[j] * v[i] == v[j] * u[i] for j in range(len(v)))
+
+
+@pytest.mark.parametrize("lat, base, roots, ambient, lo", [
+    (A_lat, A_base, _A_roots, lambda n: [n - 2 * i for i in range(n + 1)], 1),
+    (B_lat, B_base, _B_roots, lambda n: [n - i for i in range(n)], 1),
+    (C_lat, C_base, _C_roots, lambda n: [n - i for i in range(n)], 1),
+    (D_lat, D_base, _D_roots, lambda n: [n - i for i in range(n)], 2),
+])
+def test_classical_base(lat, base, roots, ambient, lo):
+    for n in range(lo, 13):
+        x = base(n)
+        check_base(lat(n), x)
+        # In the standard coordinates, x is a positive multiple of the stated vector
+        assert positive_multiple(imat(x) @ roots(n), ambient(n))
+
+
+def test_A_base_is_rho():
+    for n in range(1, 13):
+        products = check_base(A_lat(n), A_base(n))
+        assert len(set(products)) == 1
+
+
+@pytest.mark.parametrize("n", [4, 5, 6, 7, 8])
+def test_E_base(n):
+    products = check_base(E_lat(n), E_base(n))
+    if n != 5:
+        assert len(set(products)) == 1         # the Weyl vector (E_5 = D_5 uses D_base)
+
+
+@pytest.mark.parametrize("make, arg", [(A_base, 0), (B_base, 0), (C_base, 0), (D_base, 1), (E_base, 3),
+                                       (E_base, 9)])
+def test_base_invalid_rank(make, arg):
+    with pytest.raises(ValueError):
+        make(arg)

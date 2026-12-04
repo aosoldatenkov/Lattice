@@ -1,47 +1,109 @@
-from lattice._matrix import imat
+import math
+from lattice._matrix import imat, imat2flz
 from lattice.lattice import Lattice
 from lattice.enumeration import int_seq
 from lattice.roots import simple_roots, order_vert
 
 
+# The simple roots of the classical root systems, as the rows of a matrix in the standard
+# coordinates of Z^(n+1) (type A) or Z^n (types B, C, D). They form the bases of A_lat, ..., D_lat.
+
+def _chain(n, m):
+    """The vectors e_j - e_(j+1), 0 <= j < n, in Z^m."""
+    return [[int(i == j) - int(i == j + 1) for i in range(m)] for j in range(n)]
+
+def _A_roots(n):
+    return imat(_chain(n, n + 1))
+
+def _B_roots(n):
+    return imat(_chain(n - 1, n) + [[int(i == n - 1) for i in range(n)]])
+
+def _C_roots(n):
+    return imat(_chain(n - 1, n) + [[2 * int(i == n - 1) for i in range(n)]])
+
+def _D_roots(n):
+    return imat(_chain(n - 1, n) + [[int(i == n - 1 or i == n - 2) for i in range(n)]])
+
+
+def _gram(E):
+    return imat(E) @ imat(E).T
+
+def _base_from_products(A, w):
+    """The primitive integer vector x (in the basis with Gram matrix A) that is a positive multiple
+    of the vector with (x, e_i) = w_i for all basis vectors e_i."""
+    c, _ = imat2flz(A).solve(imat2flz([w]).transpose()).numer_denom()
+    c = [int(x) for x in c.entries()]
+    g = math.gcd(*c)
+    return [x // g for x in c]
+
+def _base_from_ambient(E, b):
+    """The primitive integer coordinates, in the basis given by the rows of E, of a positive multiple
+    of the vector b, which lies in the span of these rows (all vectors in standard coordinates)."""
+    return _base_from_products(_gram(E), [int(x) for x in imat(E) @ imat(b)])
+
+
 def A_lat(n):
     if n < 1:
         raise ValueError("n must be at least 1")
-    I = Lattice(1, [[1]])
-    R = I * (n + 1)
-    E = imat([[int(i == j) - int(i == j + 1) for i in range(n + 1)] for j in range(n)])
-    A = R.batch_prod(E, E)
-    return Lattice(n, A)
+    return Lattice(n, _gram(_A_roots(n)))
 
 def B_lat(n):
     if n < 1:
         raise ValueError("n must be at least 1")
-    I = Lattice(1, [[1]])
-    R = I * n
-    E = imat([[int(i == j) - int(i == j + 1) for i in range(n)] for j in range(n - 1)] +\
-        [[int(i == n - 1) for i in range(n)]])
-    A = R.batch_prod(E, E)
-    return Lattice(n, A)
+    return Lattice(n, _gram(_B_roots(n)))
 
 def C_lat(n):
     if n < 1:
         raise ValueError("n must be at least 1")
-    I = Lattice(1, [[1]])
-    R = I * n
-    E = imat([[int(i == j) - int(i == j + 1) for i in range(n)] for j in range(n - 1)] +\
-        [[2 * int(i == n - 1) for i in range(n)]])
-    A = R.batch_prod(E, E)
-    return Lattice(n, A)
+    return Lattice(n, _gram(_C_roots(n)))
 
 def D_lat(n):
     if n < 2:
         raise ValueError("n must be at least 2")
-    I = Lattice(1, [[1]])
-    R = I * n
-    E = imat([[int(i == j) - int(i == j + 1) for i in range(n)] for j in range(n - 1)] +\
-        [[int(i == n - 1 or i == n - 2) for i in range(n)]])
-    A = R.batch_prod(E, E)
-    return Lattice(n, A)
+    return Lattice(n, _gram(_D_roots(n)))
+
+
+# Base vectors of the standard chambers. The basis of X_lat(n) is a set of simple roots, and the
+# standard (Weyl) chamber is {x : (x, e_i) > 0 for all i}. X_base(n) returns a primitive integer
+# vector in its interior, in the coordinates of X_lat(n).
+
+def A_base(n):
+    """The Weyl vector rho of A_n: (rho, e_i) = 1. In Z^(n+1) it is (n, n - 2, ..., -n) / 2."""
+    if n < 1:
+        raise ValueError("n must be at least 1")
+    return _base_from_ambient(_A_roots(n), [n - 2 * i for i in range(n + 1)])
+
+def B_base(n):
+    """The vector x = (n, n - 1, ..., 1) of Z^n, with (x, a) = 1 for the simple roots a = e_i - e_(i+1)
+    and a = e_n of B_n (standard basis e_i of Z^n)."""
+    if n < 1:
+        raise ValueError("n must be at least 1")
+    return _base_from_ambient(_B_roots(n), [n - i for i in range(n)])
+
+def C_base(n):
+    """The vector x = (n, n - 1, ..., 1) of Z^n, with (x, e_i - e_(i+1)) = 1 and (x, 2 e_n) = 2
+    (standard basis e_i of Z^n)."""
+    if n < 1:
+        raise ValueError("n must be at least 1")
+    return _base_from_ambient(_C_roots(n), [n - i for i in range(n)])
+
+def D_base(n):
+    """The vector x = (n, n - 1, ..., 1) of Z^n, with (x, e_i - e_(i+1)) = 1 and (x, e_(n-1) + e_n) = 3
+    (standard basis e_i of Z^n)."""
+    if n < 2:
+        raise ValueError("n must be at least 2")
+    return _base_from_ambient(_D_roots(n), [n - i for i in range(n)])
+
+def E_base(n):
+    """The Weyl vector rho of E_n, n = 6, 7, 8: (rho, e_i) = 1. As E_lat(4) = A_lat(4) and
+    E_lat(5) = D_lat(5), E_base(4) = A_base(4) and E_base(5) = D_base(5)."""
+    if n == 4:
+        return A_base(4)
+    elif n == 5:
+        return D_base(5)
+    elif n not in [6, 7, 8]:
+        raise ValueError("n must be 4, 5, 6, 7 or 8")
+    return _base_from_products(E_lat(n).A, [1] * n)
 
 def E_lat(n):
     if n == 4:

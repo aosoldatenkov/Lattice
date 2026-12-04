@@ -320,6 +320,20 @@ class Lattice:
         else:
             return imat_diag([1] * self.rank)
 
+    def cong_sublattice(self, w: List[List[int]] | IMat, m: List[int] | IMat) -> IMat:
+        """Returns a basis for the sublattice {x in L : (x, w_i) = 0 mod m_i for all i}
+        (m_i = 0 means (x, w_i) = 0). The w_i are given in the coordinates of L."""
+        m = [int(x) for x in np.asarray(m, dtype=object).ravel()]
+        if not m:
+            return imat_diag([1] * self.rank)
+        w = imat(w)
+        if nrows(w) != len(m):
+            raise ValueError("w and m must have the same number of entries")
+        # (x, w_i) = y_i m_i with an independent multiplier y_i for each congruence
+        basis, _ = self.fibre_product(self.A @ w.T, imat_diag(m))
+        # A modulus m_i = 0 leaves y_i free: the vectors (0, e_i) give zero rows of the basis
+        return Lattice.image(basis) if 0 in m else basis
+
     def dual_vec(self, u: List[int] | IMat) -> Tuple[IMat, int]:
         """Given a vector u, finds its divisibility d in the dual lattice and a vector v, such that (u, v) = d.
         Returns the pair (v, d). Here d >= 0 generates the ideal (u, L) in Z, so that u / d is

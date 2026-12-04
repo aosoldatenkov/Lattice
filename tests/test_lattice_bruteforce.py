@@ -190,6 +190,37 @@ class TestSublattices:
             assert (x in span) == (x[:n1] @ A1 == x[n1:] @ A2).all()
 
     @pytest.mark.parametrize("seed", range(40))
+    def test_cong_sublattice(self, seed):
+        rng = random.Random(seed)
+        A = SMALL[seed]
+        n = len(A)
+        L = Lattice(n, A)
+        k = rng.randint(1, 3)
+        w = [[rng.randint(-2, 2) for _ in range(n)] for _ in range(k)]
+        m = [rng.randint(0, 4) for _ in range(k)]
+        B = L.cong_sublattice(w, m)
+        assert B.shape[1] == n
+
+        def satisfies(x):
+            # mi = 0: the exact condition (x, wi) = 0
+            return all((x @ L.A @ imat(wi)) % mi == 0 if mi else x @ L.A @ imat(wi) == 0
+                       for wi, mi in zip(w, m))
+        assert all(satisfies(b) for b in B)
+        span = Span(B)
+        assert span.rank == B.shape[0]
+        for x in box(n, 3):
+            x = imat(x)
+            assert (x in span) == satisfies(x)
+
+    def test_cong_sublattice_examples(self):
+        L = Lattice(2, [[1, 0], [0, 1]])
+        assert abs(int(fl.fmpz_mat(L.cong_sublattice([[1, 0], [0, 1]], [2, 3]).tolist()).det())) == 6
+        assert L.cong_sublattice([[1, 0], [0, 1]], [0, 3]).tolist() in ([[0, 3]], [[0, -3]])
+        assert (L.cong_sublattice([], []) == imat([[1, 0], [0, 1]])).all()
+        with pytest.raises(ValueError):
+            L.cong_sublattice([[1, 0]], [2, 3])
+
+    @pytest.mark.parametrize("seed", range(40))
     def test_subquotient(self, seed):
         rng = random.Random(seed)
         A = SMALL[seed]

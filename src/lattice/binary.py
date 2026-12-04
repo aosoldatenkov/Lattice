@@ -826,10 +826,11 @@ def list_bin_lattices(max_d, signature=None, parity=None):
 
     Method: first the indefinite lattices representing zero, which are all isomorphic to
     (0, b, h) with 0 <= b <= 2h and det = -h^2. Then all forms (a, b, h) with
-    |a| <= 2 sqrt(max_d / 3) and 0 <= h < |a|. Every definite lattice has a reduced basis
+    |a| <= 2 sqrt(max_d / 3) and 0 <= h <= |a| / 2. Every definite lattice has a reduced basis
     with |a| <= 2 sqrt(det / 3), and every indefinite lattice has a nonzero norm of
     absolute value at most 2 sqrt(|det| / 5) (Markov), which can be taken as a; h is then
-    reduced mod a and made nonnegative by a flip. Each new lattice is compared with the
+    reduced mod a to |h| <= |a| / 2 (f -> f + k e) and made nonnegative by a flip (f -> -f),
+    which do not change a. Each new lattice is compared with the
     ones found so far using is_isomorphic.
     """
     max_d = operator.index(max_d)  # TypeError for non-integers
@@ -851,7 +852,7 @@ def list_bin_lattices(max_d, signature=None, parity=None):
             if all(lat.is_isomorphic(l) == False for l in ll[lat.disc]):
                 ll[lat.disc].append(lat)
     # Listing the positive and the rest of the indefinite lattices
-    for a, h in [(a, h) for a in range(-max_a, max_a) for h in range(abs(a)) if a != 0]:
+    for a, h in [(a, h) for a in range(-max_a, max_a) for h in range(abs(a) // 2 + 1) if a != 0]:
         max_b = (max_d + h * h) // abs(a) + 1
         for b in range(-max_b, max_b):
             d = abs(a * b - h * h)
