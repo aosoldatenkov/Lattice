@@ -4,6 +4,7 @@ of reflective lattices of rank greater than 3"""
 
 from itertools import product
 from lattice import *
+from lattice.catalogue import *
 from lattice.vinberg import certify_polytope, trace_chamber
 from lattice.vinberg.orbits import trace_chamber_by_orbits
 from lattice.vinberg.quotient import quotient_chamber, verify_quotient
@@ -57,13 +58,14 @@ def CertAllDiag():
     for d, r in dr:
         CertDiag(r, d)
 
-def CertBorcherds():
-    # D20 + U
+def CertBorcherds22():
+    # D20(-1) + U
     L = D_lat(20)(-1) + U_lat()
     print(L.info())
     fname = "../output/Reflective/D20U"
+    ch = D_base(20) + [1, -1]
     res = trace_chamber(L, base=[0] * 20 + [1, 1],
-                        chamber=[22 ** 3 - i ** 3 for i in range(22)],
+                        chamber=[-x for x in ch],
                         symmetry=True,
                         progress=True,
                         threads=24,
@@ -74,6 +76,8 @@ def CertBorcherds():
                             certificate = fname + "_cert.json",
                             threads=24,
                             progress=True)
+
+def CertBorcherds18():
     # Borcherds rank 18
     G = imat([[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
               [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],

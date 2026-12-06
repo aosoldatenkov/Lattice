@@ -46,32 +46,35 @@ def TestReflections():
         count += 1
         print(f"Speed: {count / (time.perf_counter() - start):10.2f} vecs/sec", end='\r')
 
+
+CertBorcherds22()
+
 # CertApollonian(10)
 # res = load_walls("../output/Reflective/Apollonian10_walls.json")
 # L = Lattice(len(res['gram']), imat(res['gram']))
 # D = draw_Coxeter_diagram_3d(L, res["walls"], "../output/A.html", method="stress")
 
-L = Lattice(3, imat_diag([3, -4, -7]))
-res = quotient_chamber(L, base=[1, 0, 0], progress=True, threads=24)
-geodesic = res['axis']['lattice']
-v, d = L.dual_vec(L.complement(geodesic)[0])
-basis = concat_rows(geodesic, v)
-M = Lattice(3, L.batch_prod(basis, basis))
-print(M.A)
-tikzcode = RenderTiling(M, [1, 0, 0])
-lines = []
-lines.append("\\documentclass[tikz]{standalone}\n")
-lines.append("\\begin{document}\n")
-lines.extend(tikzcode)
-lines.append("\\end{document}\n")
-fname = "tiling_diag(3,-4,-7).tex"
-with open(os.path.join("../output", fname), "w", encoding="utf-8") as file_out:
-    file_out.writelines(lines)
-result = subprocess.run(["pdflatex", "\\nonstopmode\\input", fname], cwd="../output",
-                        stdout=subprocess.DEVNULL, 
-                        stderr=subprocess.PIPE)
-if result.returncode != 0:
-    raise RuntimeError(f"PDFLaTeX compilation failed: {result.stderr.decode('utf-8')}")
+# L = Lattice(3, imat_diag([3, -4, -7]))
+# res = quotient_chamber(L, base=[1, 0, 0], progress=True, threads=24)
+# geodesic = res['axis']['lattice']
+# v, d = L.dual_vec(L.complement(geodesic)[0])
+# basis = concat_rows(geodesic, v)
+# M = Lattice(3, L.batch_prod(basis, basis))
+# print(M.A)
+# tikzcode = RenderTiling(M, [1, 0, 0])
+# lines = []
+# lines.append("\\documentclass[tikz]{standalone}\n")
+# lines.append("\\begin{document}\n")
+# lines.extend(tikzcode)
+# lines.append("\\end{document}\n")
+# fname = "tiling_diag(3,-4,-7).tex"
+# with open(os.path.join("../output", fname), "w", encoding="utf-8") as file_out:
+#     file_out.writelines(lines)
+# result = subprocess.run(["pdflatex", "\\nonstopmode\\input", fname], cwd="../output",
+#                         stdout=subprocess.DEVNULL, 
+#                         stderr=subprocess.PIPE)
+# if result.returncode != 0:
+#     raise RuntimeError(f"PDFLaTeX compilation failed: {result.stderr.decode('utf-8')}")
 
 # count = 0
 # upper = 7

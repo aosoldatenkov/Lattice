@@ -22,11 +22,27 @@ y to N. So z runs over a Fincke-Pohst search in L cap N centered at -y_N, with
 To find roots crossing an edge from a vertex a towards a vector b outside the light cone (e.g. during the
 search for walls), pass a point of the edge in the light cone instead of b, such as k a + b for k large
 enough that (k a + b, k a + b) >= 0: the result consists of the roots crossing the edge between a and it.
+
+The number of the pairs (A, B) above grows with c^2 - p q, i.e. with the size of the coordinates of a and b, not
+with the length of the segment: the search is fast for the vertices of a Coxeter polytope of a reflective lattice,
+but not for points with large coordinates (such as the vertices of the chambers of a general arrangement, see
+lattice.vinberg.arrangement). segment_vectors() is a search whose cost depends on the hyperbolic length only.
+Let a, b be finite points, m a point of the segment [a, b], m^ = m / sqrt((m, m)), and
+    H = max(sinh^2 d(m, a), sinh^2 d(m, b)),   sinh^2 d(m, x) = (m, x)^2 / ((m, m) (x, x)) - 1.
+If the hyperplane of r, (r, r) = -d, meets the segment in a point x, then (r, m^)^2 = d sinh^2 d(m, r^perp) <= d H.
+For mu > 1 the quadratic form
+    Q_mu(r) = -(r, r) + mu (r, m^)^2
+is positive definite (it is -(r, r) on m^perp and (mu - 1)(m, m) on m), so these r satisfy
+    d <= Q_mu(r) <= d (1 + mu H),
+and they are found by one Fincke-Pohst search in L for the form Q_mu (reduced exactly by LLL, then enumerated in
+floating point with a margin; the vectors found are filtered exactly). The ellipsoid is a slab around m^perp, thin
+for a short segment; mu = (1 + n H) / ((n - 1) H), n = rank(L), minimizes its volume. The search lists the vectors
+of all the squares in the slab, so its cost grows fast with the length: longer segments are subdivided.
 """
 from __future__ import annotations
 import math
 from fractions import Fraction
-from typing import List, Tuple
+from typing import List, Sequence, Tuple
 import numpy as np
 import flint as fl
 from lattice._matrix import IMat, imat, imat_zero, imat2flz, flz2imat, nrows
@@ -88,13 +104,197 @@ def edge_crossing_roots(L: Lattice, a: IMat, b: IMat, include_end: bool = False,
         if found is not None:
             roots = [(imat(r), None if B == 0 else Fraction(A, -B)) for r, A, B in found]
             return sorted(roots, key=lambda x: (x[1] is None, x[1] or 0))
+    return _crossing_vectors(L, a, b, 2 * L.exp, 0, _root_mask, include_end, complement)
+
+
+def norm_mask(L: Lattice, R: np.ndarray, norms: Sequence[int], primitive: bool = True) -> np.ndarray:
+    """The mask of the rows r of R with -(r, r) in norms (and primitive, if primitive=True)."""
+    R = np.asarray(R)
+    if len(R) == 0:
+        return np.zeros(0, dtype=bool)
+    A = np.array(L.A.tolist(), dtype=object)
+    allowed = [-int(d) for d in norms]
+    try:  # in 64 bits if the squares cannot overflow
+        Ri = R.astype(np.int64)
+        bits = 2 * int(np.abs(Ri).max()).bit_length() + max(abs(int(x)) for x in A.ravel()).bit_length()
+        if bits + 2 * L.rank.bit_length() >= 62:
+            Ri = None
+    except OverflowError:
+        Ri = None
+    if Ri is not None:
+        mask = np.isin(np.einsum('ij,ij->i', Ri @ A.astype(np.int64), Ri), allowed)
+        return mask & (np.gcd.reduce(Ri, axis=1) == 1) if primitive else mask
+    sq = ((R @ A) * R).sum(axis=1)
+    return np.array([int(sq[i]) in allowed and (not primitive or math.gcd(*[int(x) for x in R[i]]) == 1)
+                     for i in range(len(R))], dtype=bool)
+
+
+def _selector(L: Lattice, norms: Sequence[int], select, primitive: bool):
+    """The mask function of the vectors of the arrangement: -(r, r) in norms, primitive (if primitive=True), and
+    select(L, R) (a mask of the rows of R) if select is given."""
+    def mask(L, R):
+        m = norm_mask(L, R, norms, primitive)
+        if select is not None and m.any():
+            m[m] &= np.asarray(select(L, R[m]), dtype=bool)
+        return m
+    return mask
+
+
+def edge_crossing_vectors(L: Lattice, a: IMat, b: IMat, norms: Sequence[int], select=None, primitive: bool = True,
+                          complement: IMat = None) -> List[Tuple[IMat, Fraction]]:
+    """All the vectors r of L with -(r, r) in norms (positive integers) whose orthogonal hyperplanes cross the open
+    segment between a and b, oriented so that (r, a) > 0 > (r, b): pairs (r, t) sorted by t = (r, a) / |(r, b)| (the
+    crossing point is proportional to a + t b). This is edge_crossing_roots with the roots replaced by the vectors
+    of the given norms (not necessarily roots: e.g. the MBM classes of a hyperkähler manifold): the same search
+    (see the module docstring) with the bound 2 exp(L) on -(r, r) replaced by max(norms), and the norms of the
+    complement part restricted to those giving a norm of the list.
+
+    Only primitive vectors are returned unless primitive=False; select(L, R) may restrict the vectors further (it
+    receives a matrix R whose rows have the right norms, and returns a mask). a and b lie in the closed future light
+    cone and are not proportional; complement is as in edge_crossing_roots."""
+    norms = sorted({int(d) for d in norms})
+    if not norms or norms[0] <= 0:
+        raise ValueError("norms must be positive integers")
+    a, b = imat([int(x) for x in a]), imat([int(x) for x in b])
+    found = _crossing_vectors(L, a, b, norms[-1], norms[0], _selector(L, norms, select, primitive), False, complement)
+    return found
+
+
+def segment_points(L: Lattice, a: IMat, b: IMat, step: float = 0.25) -> List[IMat]:
+    """Points a = x_0, x_1, ..., x_k = b of the segment [a, b] between two finite points of the future cone
+    ((a, a), (b, b), (a, b) > 0), in this order, with consecutive points at hyperbolic distance about step: the
+    intermediate points are rational approximations of the points of the subdivision into equal pieces."""
+    a, b = imat([int(x) for x in a]), imat([int(x) for x in b])
+    p, q, c = L.square(a), L.square(b), L.product(a, b)
+    if p <= 0 or q <= 0 or c <= 0:
+        raise ValueError("a and b must be finite points of the future cone")
+    if c * c == p * q:
+        return [a]
+    # cosh(l) = c / sqrt(p q), computed as acosh(1 + x) with x = (c^2 - p q) / (sqrt(p q) (c + sqrt(p q)))
+    root = math.sqrt(p * q)
+    length = math.acosh(1.0 + float(Fraction(c * c - p * q)) / (root * (c + root)))
+    pieces = max(1, math.ceil(length / step))
+    points = [a]
+    for k in range(1, pieces):
+        # The point at distance s from a is proportional to sinh(l - s) a / |a| + sinh(s) b / |b|
+        s = length * k / pieces
+        ratio = math.sinh(s) * math.sqrt(p) / (math.sinh(length - s) * math.sqrt(q))
+        fr = Fraction(ratio).limit_denominator(max(64, 64 * math.ceil(1 / ratio)))
+        if fr > 0:
+            x = fr.denominator * a + fr.numerator * b
+            x = x // math.gcd(*[int(t) for t in x])
+            if L.product(x, points[-1]) ** 2 != L.square(x) * L.square(points[-1]):
+                points.append(x)
+    if L.product(b, points[-1]) ** 2 == q * L.square(points[-1]):  # the last intermediate point is b itself
+        points.pop()
+    return points + [b]
+
+
+def segment_vectors(L: Lattice, a: IMat, b: IMat, norms: Sequence[int], select=None, primitive: bool = True,
+                    step: float = 0.25, through_a: bool = True, through_b: bool = True
+                    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """All the vectors r of L with -(r, r) in norms (positive integers) whose orthogonal hyperplanes meet the closed
+    segment [a, b] between two finite points of the future cone without containing it, oriented so that
+    (r, a) >= 0 >= (r, b). Returns (R, A, B): the vectors as the rows of R (Python integers), A = (r, a) and
+    B = (r, b). The hyperplane meets the segment in the point |B| a + A b; it passes through a iff A = 0, through b
+    iff B = 0, and separates a and b iff A > 0 > B. With through_a=False the hyperplanes through a are left out
+    (this is much faster if there are many of them and they are not needed); likewise for through_b.
+
+    This is the search in a slab described in the module docstring: unlike edge_crossing_vectors, its cost does not
+    depend on the size of the coordinates of a and b, only on the length of the segment, which is subdivided into
+    pieces of length about step. primitive and select are as in edge_crossing_vectors."""
+    norms = sorted({int(d) for d in norms})
+    if not norms or norms[0] <= 0:
+        raise ValueError("norms must be positive integers")
+    points = segment_points(L, a, b, step)
+    if len(points) < 2:
+        raise ValueError("a and b must not be proportional")
+    n = L.rank
+    G = np.array(L.A.tolist(), dtype=object)
+    Ga, Gb = (G @ np.array([int(x) for x in v], dtype=object) for v in (points[0], points[-1]))
+    pieces = [_slab_vectors(L, G, x, y, norms, Ga, Gb, through_a, through_b) for x, y in zip(points, points[1:])]
+    R = np.concatenate(pieces) if len(pieces) > 1 else pieces[0]
+    if len(pieces) > 1 and len(R):  # a hyperplane through a point of the subdivision is found in two pieces
+        R = np.array(sorted({tuple(int(t) for t in r) for r in R}), dtype=object).reshape(-1, n)
+    if len(R):
+        R = R[_selector(L, norms, select, primitive)(L, R)]
+    return R, R @ Ga, R @ Gb
+
+
+def _slab_vectors(L: Lattice, G: np.ndarray, x: IMat, y: IMat, norms: List[int], Ga: np.ndarray, Gb: np.ndarray,
+                  through_a: bool, through_b: bool) -> np.ndarray:
+    """The vectors r of L with -(r, r) in norms whose hyperplanes meet the segment [x, y] of two distinct finite
+    points, with A = (r, a) >= 0 >= B = (r, b) not both zero (A > 0 unless through_a, B < 0 unless through_b), where
+    Ga, Gb are the vectors G a, G b for the ends a, b of a segment containing [x, y]; as rows of Python integers.
+    One Fincke-Pohst search for the form Q_mu of the module docstring; G is the Gram matrix of L with Python
+    integers."""
+    n = L.rank
+    empty = np.zeros((0, n), dtype=object)
+    x = np.array([int(t) for t in x], dtype=object)
+    y = np.array([int(t) for t in y], dtype=object)
+    Gx, Gy = G @ x, G @ y
+    p, q = int(x @ Gx), int(y @ Gy)
+    # m: a rational point near the midpoint |y| x + |x| y of the segment (any point of the segment would do)
+    ratio = Fraction(math.sqrt(q / p)).limit_denominator(64)
+    if ratio <= 0:
+        ratio = Fraction(1, 64)
+    m = ratio.numerator * x + ratio.denominator * y
+    m = m // math.gcd(*[int(t) for t in m])
+    Gm = G @ m
+    mm = int(m @ Gm)
+    H = max(Fraction(int(x @ Gm) ** 2, mm * p), Fraction(int(y @ Gm) ** 2, mm * q)) - 1
+    if H <= 0:
+        raise ValueError("a and b must not be proportional")
+    mu = max(Fraction((1 + n * float(H)) / ((n - 1) * float(H))).limit_denominator(1000), Fraction(1001, 1000))
+    # scale * Q_mu, an integer positive definite matrix, and the basis T reducing it
+    scale = mu.denominator * mm
+    Q = mu.numerator * np.outer(Gm, Gm) - scale * G
+    _, T = fl.fmpz_mat([[int(t) for t in row] for row in Q]).lll(rep='gram', transform=True)
+    T = np.array([[int(t) for t in row] for row in T.tolist()], dtype=object)
+    Qf = np.array([[float(Fraction(int(t), scale)) for t in row] for row in T @ Q @ T.T])
+    # d <= Q_mu(r) <= d (1 + mu H) for the vectors wanted; the margins cover the rounding of the floating point search
+    bound = float(norms[-1] * (1 + mu * H))
+    sol = FPSearch(Qf, np.zeros(n), norms[0] - 0.5, bound * (1 + 1e-9) + 1e-9).search_all()
+    if not len(sol):
+        return empty
+    sol = np.array(sol, dtype=np.int64).reshape(-1, n)
+    size = int(np.abs(sol).max()).bit_length() + n.bit_length()
+
+    def products(M):
+        """sol @ M for an integer matrix or vector M (Python integers), in 64 bits if this cannot overflow."""
+        if max(abs(int(t)) for t in M.ravel()).bit_length() + size < 62:
+            return sol @ M.astype(np.int64)
+        return sol.astype(object) @ M
+
+    # (r, r) in the reduced basis: its Gram matrix is small, since the basis is reduced for a majorant of -( , )
+    sq = -(products(T @ G @ T.T) * sol).sum(axis=1)
+    sol = sol[np.isin(sq.astype(np.int64), norms) if sq.dtype != object else
+              np.array([int(t) in norms for t in sq], dtype=bool)]
+    if not len(sol):
+        return empty
+    X, Y = products(T @ Gx), products(T @ Gy)
+    sol = sol[np.array((X >= 0) & (Y <= 0) | (X <= 0) & (Y >= 0), dtype=bool)]  # meets [x, y]
+    if not len(sol):
+        return empty
+    A, B = products(T @ Ga), products(T @ Gb)
+    keep = (A >= 0) & (B <= 0) & ((A > 0) | (B < 0))
+    if not through_a:
+        keep = keep & (A > 0)
+    if not through_b:
+        keep = keep & (B < 0)
+    return sol[np.array(keep, dtype=bool)].astype(object) @ T
+
+
+def _crossing_vectors(L: Lattice, a: IMat, b: IMat, max_norm: int, min_norm: int, mask, include_end: bool,
+                      complement: IMat) -> List[Tuple[IMat, Fraction | None]]:
+    """The search of edge_crossing_roots and edge_crossing_vectors: the vectors r with
+    min_norm <= -(r, r) <= max_norm, (r, a) > 0 > (r, b) and mask(L, R) true (R the matrix of the candidates)."""
     p, q, c = L.square(a), L.square(b), L.product(a, b)
     if p < 0 or q < 0 or c <= 0:
         raise ValueError("a and b must lie in the closed future light cone")
     D = c * c - p * q  # -det of the Gram matrix of Pi, positive
     if D <= 0:
         raise ValueError("a and b must not be proportional")
-    exp = L.exp
     n = L.rank
     # Lambda: the image of L under y -> ((y, a), (y, b)), with a basis in the form (B, A) = s (b1, a1) + t (0, a2)
     # and lifts of the basis vectors to L
@@ -120,7 +320,7 @@ def edge_crossing_roots(L: Lattice, a: IMat, b: IMat, include_end: bool = False,
     GN = L.batch_prod(Nb, Nb)
     GN_inv = fl.fmpq_mat(imat2flz(GN)).inv() if n > 2 else None
     Q = np.array(-GN, dtype=float) if n > 2 else None
-    bound = 2 * exp * D  # on (x, x) = A^2 q + 2 A |B| c + B^2 p
+    bound = max_norm * D  # on (x, x) = A^2 q + 2 A |B| c + B^2 p
     result = []
     s = -1
     while True:
@@ -143,7 +343,7 @@ def edge_crossing_roots(L: Lattice, a: IMat, b: IMat, include_end: bool = False,
                 A = s * a1 + t * a2
                 y = s * g1 + t * g2
                 r_pi2 = Fraction(-(A * A * q + 2 * A * absB * c + absB * absB * p), D)
-                result.extend((r, A, B) for r in _promote(L, y, r_pi2, Nb, GN_inv, Q, exp))
+                result.extend((r, A, B) for r in _promote(L, y, r_pi2, Nb, GN_inv, Q, max_norm, min_norm, mask))
         s -= 1
     # The roots found have (r, a) = A > 0 > (r, b) = B by construction (the lifts y + z with z in N keep the
     # products), and distinct (A, B) or z give distinct roots
@@ -153,17 +353,20 @@ def edge_crossing_roots(L: Lattice, a: IMat, b: IMat, include_end: bool = False,
         A_max = math.isqrt(bound // q)
         for t in range(1, A_max // a2 + 1):
             A = t * a2
-            found = _promote(L, t * g2, Fraction(-A * A * q, D), Nb, GN_inv, Q, exp)
+            found = _promote(L, t * g2, Fraction(-A * A * q, D), Nb, GN_inv, Q, max_norm, min_norm, mask)
             if found:
                 roots.extend((r, None) for r in found)
                 break
     return roots
 
 
-def _promote(L, y, r_pi2, Nb, GN_inv, Q, exp) -> List[IMat]:
-    """The roots y + z, z in L cap N (basis Nb), with (y + z, y + z) >= -2 exp."""
+def _promote(L, y, r_pi2, Nb, GN_inv, Q, max_norm, min_norm=0, mask=None) -> List[IMat]:
+    """The vectors r = y + z, z in L cap N (basis Nb), with min_norm <= -(r, r) <= max_norm and mask(L, R) true
+    (by default the roots); r_pi2 is the square of the projection of y to the orthogonal complement of N."""
+    if mask is None:
+        mask = _root_mask
     if GN_inv is None:
-        return [y] if L.is_root(y) else []
+        return [y] if mask(L, np.array([[int(x) for x in y]], dtype=object))[0] else []
     # The coordinates of the projection of y to N in the basis Nb: (y, Nb) GN^{-1}. Subtracting the nearest
     # vector of L cap N from y does not change the coset y + (L cap N), and brings the center of the
     # search into [-1/2, 1/2]^(n-2): the lift y itself can be large (it comes from an HNF transformation),
@@ -173,16 +376,16 @@ def _promote(L, y, r_pi2, Nb, GN_inv, Q, exp) -> List[IMat]:
     nearest = [math.floor(x + Fraction(1, 2)) for x in coords]
     y = y - imat(nearest) @ Nb
     center = [float(x - k) for x, k in zip(coords, nearest)]
-    # -(y_N + z)^2 = (r_Pi, r_Pi) - (r, r) <= 2 exp + (r_Pi, r_Pi); its values lie in (r_Pi, r_Pi) + Z, so the
+    # -(y_N + z)^2 = (r_Pi, r_Pi) - (r, r) <= max_norm + (r_Pi, r_Pi); its values lie in (r_Pi, r_Pi) + Z, so the
     # bound keeps a margin of 0.5 from them, and the lower bound -0.5 admits z = -y_N
-    ubound = float(2 * exp + r_pi2) + 0.5
+    ubound = float(max_norm + r_pi2) + 0.5
     if ubound < 0:
         return []
-    ks = FPSearch(Q, np.array(center), -0.5, ubound).search_all()
+    ks = FPSearch(Q, np.array(center), max(float(min_norm + r_pi2), 0.0) - 0.5, ubound).search_all()
     if not ks:
         return []
     R = np.array([int(x) for x in y], dtype=object) + np.array(ks, dtype=object) @ np.array(Nb.tolist(), dtype=object)
-    return [imat([int(x) for x in R[i]]) for i in np.nonzero(_root_mask(L, R))[0]]
+    return [imat([int(x) for x in R[i]]) for i in np.nonzero(mask(L, R))[0]]
 
 
 def _root_mask(L: Lattice, R: np.ndarray) -> np.ndarray:
