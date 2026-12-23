@@ -271,3 +271,172 @@ def test_against_discriminant_forms(rank, seed, max_disc, max_pairs):
         same += expected
         assert (Genus(L) == Genus(M)) == expected, (L.A.tolist(), M.A.tolist())
     assert 0 < same < min(len(pairs), max_pairs)  # both outcomes occur
+
+
+# ---------------------------------------------------------------------------------------------
+# Genera given by their symbols: from_symbol, from_string, local_symbol
+# ---------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("A", SAMPLES)
+def test_from_string_round_trip(A):
+    G = Genus(Lattice(len(A), A))
+    H = Genus.from_string(G.str())
+    assert H == G and H.sym.keys() == G.sym.keys()
+    assert H.rank == len(A) and H.det == int(Lattice(len(A), A).A_fl.det())
+
+
+@pytest.mark.parametrize("A", SAMPLES)
+def test_from_symbol_completes_unimodular_constituents(A):
+    """The unimodular constituents are determined by the other ones, the signature and the parity."""
+    G = Genus(Lattice(len(A), A))
+    stripped = {p: {e: c for e, c in s.items() if e > 0} for p, s in G.sym.items()}
+    assert Genus.from_symbol(G.signature, G.parity, stripped) == G
+
+
+@pytest.mark.parametrize("A", SAMPLES)
+def test_local_symbol(A):
+    """local_symbol(p) is the p-adic symbol also for the primes not dividing the discriminant."""
+    L = Lattice(len(A), A)
+    G = Genus(L)
+    for p in (2, 3, 5, 7):
+        e = factorint(L.exp).get(p, 0)
+        assert Genus.same_symbol(p, G.local_symbol(p), Genus.symbol(L.A, p, e))
+
+
+def test_from_string():
+    assert Genus.from_string("II_{4, 0}(5^{+1})") == Genus(A_lat(4))
+    assert Genus.from_string("II_{4,0}(2_II^{-2})") == Genus(D_lat(4))
+    assert Genus.from_string("II_{4,0}(2^{-2})") == Genus(D_lat(4))
+    assert Genus.from_string("I_{4, 0}(1_4^{+4})") == Genus(I_lat(4, 0))
+    assert Genus.from_string(" II_{1, 9} ") == Genus(U_lat() + E_lat(8)(-1))
+    assert Genus.from_string("I_{4, 0}(3^{-1} 5^{-1})") == Genus(diag(1, 1, 1, 15))
+    assert Genus.from_string("I_{2, 1}(1_{4}^{-2}4_{7}^{1}:1^{-2}3^{1})") == Genus(diag(1, -4, 3))
+    # The signs of the constituents distinguish the genera of the same determinant
+    assert Genus.from_string("I_{4, 0}(3^{+1}5^{+1})") == Genus(diag(1, 1, 3, 5))
+    assert Genus.from_string("I_{4, 0}(3^{+1}5^{+1})") != Genus(diag(1, 1, 1, 15))
+
+
+def test_formal_2adic_symbol():
+    """A symbol with walked signs, whose constituents do not exist themselves: the unimodular constituent of
+    I(2_2^{+2}3^{-1}) would have dimension 2, sign -1 and oddity 0. It is the genus of <1, 1, 2, 6>."""
+    G = Genus.from_string("I_{4, 0}(2_2^{+2}3^{-1})")
+    assert G == Genus(diag(1, 1, 2, 6))
+    assert G == Genus.from_string("I_{4, 0}(1_{0}^{+2}2_{6}^{-2}3^{-1})")
+    c = G.sym[2][0]
+    assert (c.sign, c.tr) != (-1, 0)
+
+
+@pytest.mark.parametrize("s", [
+    "I_{4, 0}(3^{-1}",                  # no closing bracket
+    "I_{4, 0}(3^-1)",                   # no braces
+    "III_{4, 0}",
+    "I_{4, 0}(6^{1})",                  # the scale is not a prime power
+    "I_{4, 0}(3_1^{1})",                # an oddity for p odd
+    "I_{4, 0}(3^{1}3^{1})",             # a repeated constituent
+    "I_{4, 0}(1^{4})",                  # the prime of the unimodular constituent is not determined
+    "I_{2, 0}(3^{3})",                  # the dimensions exceed the rank
+    "I_{1, 0}(3^{-1})",                 # <3> has the sign +1 at 3
+    "I_{2, 0}(1_0^{-2})",               # the sign does not agree with the determinant
+    "II_{4, 0}",                        # the oddity formula: there is no even unimodular lattice of rank 4
+    "II_{2, 2}(3^{-1}7^{+1})",          # the oddity formula
+    "I_{0, 1}(2_7^{1}9^{1})",           # <-18> is even
+    "II_{3, 0}(3^{1})",                 # an even unimodular 2-adic form has an even dimension
+])
+def test_from_string_invalid(s):
+    with pytest.raises(ValueError):
+        Genus.from_string(s)
+
+
+# ---------------------------------------------------------------------------------------------
+# The mass formula
+# ---------------------------------------------------------------------------------------------
+
+def binary_aut_order(a, b, h):
+    """The number of integral automorphisms of the positive definite form a x^2 + 2 h x y + b y^2, by listing
+    the pairs of vectors of norms a, b with the product h that form a basis."""
+    def vectors(N):
+        r = int((4 * N) ** 0.5) + 2
+        return [(x, y) for x in range(-r, r + 1) for y in range(-r, r + 1)
+                if a * x * x + 2 * h * x * y + b * y * y == N]
+    return sum(1 for u in vectors(a) for v in vectors(b)
+               if a * u[0] * v[0] + h * (u[0] * v[1] + u[1] * v[0]) + b * u[1] * v[1] == h
+               and abs(u[0] * v[1] - u[1] * v[0]) == 1)
+
+
+def binary_genera(max_d):
+    """The genera of positive definite binary lattices of determinant at most max_d, each as the pair of the
+    genus and the list of (lattice, |O(L)|) over its classes; from list_bin_lattices."""
+    from lattice.binary import list_bin_lattices
+    genera = []
+    for d, forms in sorted(list_bin_lattices(max_d, signature=(2, 0)).items()):
+        found = []
+        for B in forms:
+            a, b, h = B.can.a, B.can.b, B.can.h
+            L = Lattice(2, [[a, h], [h, b]])
+            G = Genus(L)
+            entry = next((g for g in found if g[0] == G), None)
+            if entry is None:
+                found.append((G, [(L, binary_aut_order(a, b, h))]))
+            else:
+                entry[1].append((L, binary_aut_order(a, b, h)))
+        genera += found
+    return genera
+
+
+def test_mass_known():
+    from fractions import Fraction
+    from math import factorial
+
+    def mass(s):
+        return Genus.from_string(s).mass()
+
+    # Z^n is alone in its genus for n <= 8, with the group of order 2^n n!
+    for n in range(1, 9):
+        assert mass(f"I_{{{n}, 0}}") == Fraction(1, 2 ** n * factorial(n))
+    # Z^9 and E8 + Z
+    assert mass("I_{9, 0}") == Fraction(1, 2 ** 9 * factorial(9)) + Fraction(1, 2 * 696729600)
+    # The even unimodular lattices: E8; E8 + E8 and D16+; the 24 Niemeier lattices
+    assert mass("II_{8, 0}") == Fraction(1, 696729600)
+    assert mass("II_{16, 0}") == Fraction(691, 277667181515243520000)
+    assert mass("II_{24, 0}") == Fraction(1027637932586061520960267, 129477933340026851560636148613120000000)
+    # Root lattices that are alone in their genera, with |O(L)| = |W| * (the symmetries of the diagram)
+    for L, order in [(A_lat(1), 2), (A_lat(2), 12), (A_lat(3), 48), (A_lat(4), 240), (D_lat(4), 1152),
+                     (D_lat(5), 3840), (E_lat(6), 103680), (E_lat(7), 2903040), (A_lat(1) + A_lat(1), 8)]:
+        assert Genus(L).mass() == Fraction(1, order)
+        assert Genus(L(-1)).mass() == Fraction(1, order)
+        assert Genus(L(3)).mass() == Fraction(1, order)
+
+
+def test_mass_conway_sloane():
+    """The examples of Conway, Sloane, Low-dimensional lattices. IV. The mass formula."""
+    from fractions import Fraction
+    # Sec. 9 (i): diag{7, 1, 1}, with the classes 7_1 + I_2 and 7_2 + I_1 of group orders 16 and 8
+    assert Genus(diag(7, 1, 1)).mass() == Fraction(3, 16)
+    # Sec. 9 (ii): a_3 + I_1 of determinant 24, with two classes of group orders 32 and 16
+    a3 = Lattice(3, [[7, 1, 1], [1, 2, 0], [1, 0, 2]])
+    assert (a3 + diag(1)).disc == 24
+    assert Genus(a3 + diag(1)).mass() == Fraction(3, 32)
+    # Table 7: the genera I_n(11^+) of diag{11, 1, ..., 1}
+    table = ["1/2", "3/4", "5/16", "7/96", "61/3840", "9/2560", "133/165888"]
+    for n, m in enumerate(table, start=1):
+        assert Genus(diag(11, *[1] * (n - 1))).mass() == Fraction(m)
+    # Sec. 6: in dimension 1 the mass is 1/2 (the leading factor 2 of the formula is replaced by 1)
+    for d in list(range(1, 50)) + [64, 96, 144, 1000]:
+        assert Genus(diag(d)).mass() == Fraction(1, 2)
+        assert Genus(diag(-d)).mass() == Fraction(1, 2)
+
+
+def test_mass_binary():
+    """The mass is the sum of 1 / |O(L)| over the classes, for all genera of binary lattices of small
+    determinant: these have 2-adic symbols of many kinds (types I and II, bound and free constituents)."""
+    from fractions import Fraction
+    genera = binary_genera(100)
+    assert len(genera) > 300
+    for G, classes in genera:
+        assert G.mass() == sum(Fraction(1, order) for _, order in classes), G.str()
+        assert Genus(classes[0][0](-1)).mass() == G.mass()
+
+
+def test_mass_indefinite():
+    with pytest.raises(ValueError):
+        Genus(U_lat() + E_lat(8)(-1)).mass()

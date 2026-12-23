@@ -28,7 +28,17 @@ vector (307 orbits of vertices: 284 finite ones and 23 cusps).
   ("shift") of the river, enumeration of binary lattices up to a discriminant bound.
 - **Genus** (`lattice.genus`): p-adic and 2-adic Conway–Sloane symbols, string output in
   Conway–Sloane notation, and genus equality via the 2-adic oddity/sign-walking rules
-  (Conway–Sloane, ch. 15, §7, Thm. 10).
+  (Conway–Sloane, ch. 15, §7, Thm. 10). A genus can also be given by its symbol
+  (`Genus.from_symbol`, `Genus.from_string`), with the unimodular constituents recovered from
+  the determinant and the oddity formula. `Genus.mass` is the exact mass of a genus of definite
+  lattices (the Minkowski–Siegel formula in the form of Conway–Sloane).
+- **Lattices of a genus** (`lattice.neighbours`): `genus_representative` constructs a lattice of
+  a given genus (any signature), starting from a diagonal form of the same rational quadratic
+  space (Hilbert symbols, Hasse invariants) and changing it at one prime at a time through
+  sublattices and overlattices of index `p`; meant for small ranks and small primes.
+  For definite lattices: Kneser's `neighbours`, the isometry test `is_isometric` and the order
+  `aut_order` of `O(L)` (canonical forms by nauty), and `genus_classes`, the list of the
+  isometry classes of a genus, certified by the mass formula.
 - **Discriminant forms** (`lattice.discform`): the discriminant form, elements `u` with
   `b(u, u)` integral, the maximal such subgroups (a Bron–Kerbosch-style search over subgroups;
   also as an iterator, `iter_max_isospaces`) and the corresponding integral overlattices, with
@@ -145,7 +155,7 @@ verify_quotient("quotient.json")
 | `src/cpp/` | C++ sources of the extensions. |
 | `CMakeLists.txt` | Build of the extensions (finds pybind11, Eigen, GMP). |
 | `tests/` | pytest suite: a light set of regression checks against known results (`I_{1,n}`, `II_{1,9}` = E10, `E_n`, `D_n`, Leech, genus invariance, edge tracing, certificates and their tampering, ...). |
-| `experiments/` | Research scripts: `allcock.py` (Allcock's rank-3 list), `reflective_tests.py` (certification of known reflective lattices: diagonal lattices, Apollonian, Borcherds, Vinberg, Bogachev–Perepechko, and `II_{1,25}`), `render_examples.py` (Apollonian packings, tilings), `run.py` (scratchpad), and the folder `OG10/` (the hyperkähler manifold of OG10 type with the Néron–Severi lattice `D_20(-1) + U`: see `experiments/OG10/README.md`). `reflective_tests.py` writes to `../output/Reflective/` (run it from `experiments/`), `render_examples.py` to `output/` (run it from the repository root); `allcock.py` finds its paths itself. |
+| `experiments/` | Research scripts: `allcock.py` (Allcock's rank-3 list), `reflective_tests.py` (certification of known reflective lattices: diagonal lattices, Apollonian, Borcherds, Vinberg, Bogachev–Perepechko, the tables of Scharlau–Walhorn in ranks 4 and 5 and of Turkalj in rank 6 with the classes of its genera, and `II_{1,25}`), `render_examples.py` (Apollonian packings, tilings), `run.py` (scratchpad), and the folder `OG10/` (the hyperkähler manifold of OG10 type with the Néron–Severi lattice `D_20(-1) + U`: see `experiments/OG10/README.md`). `reflective_tests.py` writes to `../output/Reflective/` (run it from `experiments/`), `render_examples.py` to `output/` (run it from the repository root); `allcock.py` finds its paths itself. |
 | `notebooks/run.ipynb` | Working notebook. |
 | `data/` | Local data for the experiments (git-ignored, see `data/README.md`). |
 | `docs/Vinberg.md` | Vinberg's algorithm as implemented: the adapted basis, the root search by height, the selection of the walls. |
