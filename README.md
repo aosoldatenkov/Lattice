@@ -45,6 +45,14 @@ vector (307 orbits of vertices: 284 finite ones and 23 cusps).
   the embedding of `L` into them.
 - **Standard lattices** (`lattice.catalogue`): `A_n, B_n, C_n, D_n, E_6..8`, `U(n)`, `I_{p,q}`,
   `II_{n,1}`, two constructions of the Leech lattice.
+- **Database of lattices** (`lattice.database`): the Catalogue of Lattices of Nebe–Sloane
+  (858 positive definite lattices of ranks 1 to 248) as a searchable database. It is built once
+  from the catalogue file `data/union` with `python -m lattice.database build` (2 minutes): the
+  Gram matrices are read from the many layouts of the catalogue, and the invariants (rank,
+  determinant, parity, discriminant group, genus, minimal norm and kissing number) are computed
+  from them and compared with the stated ones. `Database().select(rank=8, det=1)` lists the
+  entries with given invariants, `db["E8"].lattice()` gives a `Lattice`, and `db.find(L)` names
+  a given lattice. See `data/README.md`.
 - **Root systems and polyhedra** (`lattice.roots`): Coxeter graphs, simple roots, decomposition
   of definite lattices into irreducibles, exact extremal rays of polyhedral cones (`pycddlib`).
 - **Vector enumeration** (`lattice.enumeration`): ordered enumeration of `Z^n`, Fincke–Pohst
@@ -155,9 +163,9 @@ verify_quotient("quotient.json")
 | `src/cpp/` | C++ sources of the extensions. |
 | `CMakeLists.txt` | Build of the extensions (finds pybind11, Eigen, GMP). |
 | `tests/` | pytest suite: a light set of regression checks against known results (`I_{1,n}`, `II_{1,9}` = E10, `E_n`, `D_n`, Leech, genus invariance, edge tracing, certificates and their tampering, ...). |
-| `experiments/` | Research scripts: `allcock.py` (Allcock's rank-3 list), `reflective_tests.py` (certification of known reflective lattices: diagonal lattices, Apollonian, Borcherds, Vinberg, Bogachev–Perepechko, the tables of Scharlau–Walhorn in ranks 4 and 5 and of Turkalj in rank 6 with the classes of its genera, and `II_{1,25}`), `render_examples.py` (Apollonian packings, tilings), `run.py` (scratchpad), and the folder `OG10/` (the hyperkähler manifold of OG10 type with the Néron–Severi lattice `D_20(-1) + U`: see `experiments/OG10/README.md`). `reflective_tests.py` writes to `../output/Reflective/` (run it from `experiments/`), `render_examples.py` to `output/` (run it from the repository root); `allcock.py` finds its paths itself. |
+| `experiments/` | Research scripts: `allcock.py` (Allcock's rank-3 list), `reflective_tests.py` (certification of known reflective lattices: diagonal lattices, Apollonian, Borcherds, Vinberg, Bogachev–Perepechko, the tables of Scharlau–Walhorn in ranks 4 and 5 and of Turkalj in rank 6 with the classes of its genera, and `II_{1,25}`), `w2_cusps.py` (the decomposition `W = W_2 ⋊ W_+` of the Weyl group by the 2-reflection subgroup, from the certificates in `output/Reflective/`: whether `W_+` is finite, and the cusps of the chamber of `W_2` on the ideal boundary in the stereographic projection: a picture in rank 4, a PLY point cloud in rank 5, written to `output/W2/`), `render_examples.py` (Apollonian packings, tilings), `run.py` (scratchpad), and the folder `OG10/` (the hyperkähler manifold of OG10 type with the Néron–Severi lattice `D_20(-1) + U`: see `experiments/OG10/README.md`). `reflective_tests.py` writes to `../output/Reflective/` (run it from `experiments/`), `render_examples.py` to `output/` (run it from the repository root); `allcock.py` finds its paths itself. |
 | `notebooks/run.ipynb` | Working notebook. |
-| `data/` | Local data for the experiments (git-ignored, see `data/README.md`). |
+| `data/` | Local data for the experiments and the database of lattices (git-ignored, see `data/README.md`). |
 | `docs/Vinberg.md` | Vinberg's algorithm as implemented: the adapted basis, the root search by height, the selection of the walls. |
 | `docs/EdgeTracing.md` | Edge tracing, the C++ core, the orbit certification, non-reflectivity, the chamber modulo its symmetries, the reports. |
 | `docs/bibliography.md` | Annotated literature list: Vinberg, Nikulin, Borcherds, Conway, Allcock, K3 surfaces, classification of reflective lattices. |

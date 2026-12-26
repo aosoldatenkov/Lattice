@@ -1,6 +1,6 @@
 # Data
 
-Data files used by the scripts in `experiments/` and `notebooks/`. Only Allcock's list `allcock` is tracked, with this README. The data set `allcock.jsonl` (about 12 MB) and its metadata are rebuilt from the list by `python experiments/allcock.py build` (about 5 minutes); the run results and the older files are local.
+Data files used by the scripts in `experiments/` and `notebooks/`, and by the database of lattices `lattice.database` (the last section). Only Allcock's list `allcock` is tracked, with this README. The data set `allcock.jsonl` (about 12 MB) and its metadata are rebuilt from the list by `python experiments/allcock.py build` (about 5 minutes); the run results and the older files are local.
 
 The lattices come from the preprint of D. Allcock, *The reflective Lorentzian lattices of rank 3* (arXiv 2010; Mem. AMS 2012), which lists 8595 reflective lattices. The TeX source `docs/rk3monolithic.tex` is also a Perl script that prints the list: `perl docs/rk3monolithic.tex all > data/allcock`.
 
@@ -49,3 +49,46 @@ One file per run (`<form>-<timestamp>.jsonl` by default), appended line by line,
 When the run finishes, the record also has `walls` (in the coordinates of the form), `walls_allcock` (in Allcock's coordinates), `nwalls`, `chamber`, `matches`, `certified`, `searched_height`, `base` (the base point, in the coordinates of the form), `base_norm` (its square) and `base_walls` (the number of walls through it). The walls generally bound a different chamber than Allcock's roots (one conjugate under the Weyl group), so they are compared through `chamber`, not directly.
 
 In Python: `load_dataset()`, `select(...)`, `run_vinberg(...)`, `load_results()`, `latest(...)` and `summary(...)` in `experiments/allcock.py`.
+
+## The catalogue of Nebe–Sloane: `union` and `nebe_sloane.jsonl`
+
+`union` is the Catalogue of Lattices of G. Nebe and N. J. A. Sloane (https://www.math.rwth-aachen.de/~Gabriele.Nebe/LATTICES/) as one text file: 870 records, one per lattice, each a sequence of fields `%KEY` (`%NAME`, `%DIMENSION`, `%GRAM`, `%DET`, `%MINIMAL_NORM`, ..., `%LAST_LINE`). The database `nebe_sloane.jsonl` is built from it by `python -m lattice.database build` (about 2 minutes) and read by `lattice.database.Database`; both files are local (git-ignored).
+
+| File | Contents |
+|------|----------|
+| `union` | The catalogue, as downloaded. |
+| `nebe_sloane.jsonl` | The database: one JSON record per lattice, 858 positive definite lattices of ranks 1 to 248. |
+| `nebe_sloane.jsonl.meta.json` | How it was built: the SHA-256 of the source, the records left out with the reasons, the repeated records, and the entries whose stated invariants differ from the computed ones. |
+
+The catalogue was written by hand, so the database does not rely on its stated invariants: the Gram matrix is read from the record (a full matrix or a triangle, with several kinds of headers, in decimals, or in the syntax of Magma, Maple or PARI; for 13 records, from an integer basis with a stated factor), and the invariants are computed from it. Of the 870 records, 2 are left out because their Gram matrices are irrational (`Bring8`, `mcc`), and 10 repeat the name and the Gram matrix of an earlier record. The 23 lattices `D_n^*` have half-integral Gram matrices and are stored rescaled, with the factor in `scale`. For 20 entries a stated invariant differs from the computed one (`mismatch`): wrong or differently scaled determinants and minimal norms, misprinted kissing numbers, and lists of elementary divisors that do not match the matrix.
+
+| Field | Contents |
+|-------|----------|
+| `id` | the name; `name#2`, `name#3`, ... for the later entries with the same name and another Gram matrix |
+| `name`, `lines` | the name in the catalogue, and the lines `[first, last]` of the record in `union` |
+| `rank`, `det`, `parity`, `dgroup`, `exp` | computed: the rank, the determinant, `"even"` or `"odd"`, the invariant factors other than 1 of the discriminant group, and its exponent |
+| `genus` | the Conway–Sloane symbol, read back by `Genus.from_string` |
+| `min`, `kissing` | computed for the ranks up to 32: the minimal norm and the number of minimal vectors; `null` in higher ranks |
+| `scale` | the integer s such that the Gram matrix of the catalogue is `gram` / s (1 for an integral lattice) |
+| `source` | `"gram"` or `"basis"`: the field that the Gram matrix was read from |
+| `stated` | the invariants as stated in the catalogue, in its scale: `dimension`, `det`, `min`, `kissing`, `group_order`, `divisors` |
+| `mismatch` | the names of the stated invariants that differ from the computed ones |
+| `properties` | the stated properties, e.g. `{"integral": 1, "modular": 2}` |
+| `group_name`, `notes`, `references` | text of the catalogue |
+| `gram` | the Gram matrix |
+
+The other fields of the catalogue (generators of the automorphism group, minimal vectors, theta series, ...) are not copied to the database; `Database.raw(entry)` reads them from `union`.
+
+In Python:
+
+```python
+from lattice.database import Database
+db = Database()
+db.select(rank=8, det=1)                       # a value, a range or list, or a function per attribute
+db.select(rank=range(20, 25), parity="even", min=4)
+db.select(genus=E_lat(6))                      # the entries of a genus
+db["Leech"].lattice()                          # a Lattice
+db.find(D_lat(4))                              # the entries isometric to a lattice (needs pynauty)
+```
+
+On the command line: `python -m lattice.database list --rank 24 --det 1` and `python -m lattice.database show E8`.
