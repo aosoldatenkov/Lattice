@@ -10,8 +10,8 @@ vertex, every edge and every wall of C (each wall contains a vertex), and the re
 construction.
 
 The walls of C at a new vertex are found locally (they need not be the mirrors found crossing the edge):
-  - at a finite vertex q, the roots orthogonal to q form a finite root system R_q of rank n - 1 (height 0
-    of a root search from q); the walls of C at q are its simple roots for the chamber of R_q containing
+  - at a finite vertex q, the roots orthogonal to q form a finite root system R_q of rank n - 1
+    (walls.point_roots); the walls of C at q are its simple roots for the chamber of R_q containing
     C. If F are the walls of C along the incoming segment and u points from q back along it, this is the
     chamber containing u + eps y, where y in span(F) has (y, w) = 1 for w in F (_local_walls);
   - at an ideal vertex z (a cusp), the roots through z form an affine root system; the walls of C at z
@@ -51,7 +51,11 @@ import struct
 import tempfile
 import time
 from array import array
-from concurrent.futures import ProcessPoolExecutor, Future, wait, FIRST_COMPLETED
+import multiprocessing
+import multiprocessing.connection
+import pickle
+from collections import deque
+from concurrent.futures import Future
 from functools import cached_property
 from fractions import Fraction
 from itertools import product
@@ -60,11 +64,11 @@ import numpy as np
 import flint as fl
 from lattice._matrix import IMat, imat, imat2flz, nrows
 from lattice.lattice import Lattice
-from lattice.vinberg.walls import cusp_walls
+from lattice.enumeration import SearchBudgetExceeded, root_search_budget, set_root_search_budget
+from lattice.vinberg.walls import cusp_walls, point_roots
 from lattice.binary import BinLattice
 from lattice._matrix import inv2x2
 from lattice.vinberg.edges import edge_crossing_roots, lll_negative_definite, edge_cpp, fits_int64
-from lattice.vinberg.certify import roots_by_height
 from lattice.vinberg.coxeter import WallDiagram
 
 
@@ -129,7 +133,7 @@ def _dual_in_span(L: Lattice, F: List[IMat]) -> IMat:
 def _local_walls(L: Lattice, q: IMat, F: List[IMat], u: IMat) -> List[IMat]:
     """The walls of the chamber at the finite point q, given the walls F of the chamber along the incoming
     segment (all of them pass through q) and the direction u (orthogonal to q and F) from q back along it."""
-    roots = roots_by_height(L, q, 0)
+    roots = point_roots(L, q)
     y = _dual_in_span(L, F)
     A = np.array(L.A.tolist(), dtype=object)
     R = np.array([[int(x) for x in r] for r in roots], dtype=object)
@@ -521,6 +525,8 @@ def _task_edge(L, max_steps, a, edge_walls, dropped, walls, cpp=True):
                 return tuple(end), True, None, None
         except OverflowError:
             pass
+        except SearchBudgetExceeded:
+            raise
         except RuntimeError as e:
             return _task_edge(L, max_steps, a, edge_walls, dropped, walls, cpp=False)[:3] + (str(e),)
     a = imat(list(a))
@@ -555,6 +561,8 @@ def _task_cusp(L, z, edge_walls, m, cpp=True, drops=True):
             return [tuple(w) for w in walls], list(product(*comps)) if drops else [list(c) for c in comps], None
         except OverflowError:
             pass
+        except SearchBudgetExceeded:
+            raise
         except RuntimeError as e:
             return _task_cusp(L, z, edge_walls, m, cpp=False, drops=drops)[:2] + (str(e),)
     z, m = imat(list(z)), imat(list(m))
@@ -567,10 +575,14 @@ def _task_cusp(L, z, edge_walls, m, cpp=True, drops=True):
 _WORKER = {}
 
 
-def _init_worker(gram, max_steps, cpp=True):
+def _init_worker(gram, max_steps, cpp=True, budget=...):
+    """Sets up a worker process (or this process, for _InlineExecutor). budget: the root search budget of the main
+    process (None: no budget), which a worker started by fork has already; by default it is left as it is."""
     _WORKER["L"] = Lattice(len(gram), gram)
     _WORKER["max_steps"] = max_steps
     _WORKER["cpp"] = cpp
+    if budget is not ... and budget != root_search_budget():
+        set_root_search_budget(budget)
 
 
 def _run_task(kind, args):
@@ -582,11 +594,131 @@ def _run_task(kind, args):
     return _task_cusp(L, *args, cpp=_WORKER["cpp"])
 
 
+def _worker_main(conn, initargs, inherited):
+    """A worker process of _WorkerPool: runs the tasks (kind, args) received from conn with _run_task, and sends
+    back (True, result) or (False, exception). Ends when the pool closes its end of the pipe."""
+    for c in inherited:  # the ends of the pipes of the other workers, copied by fork: with them open here, those
+        c.close()        # workers would not see the end of the main process
+    try:
+        _init_worker(*initargs)
+        while True:
+            try:
+                kind, args = conn.recv()
+            except EOFError:
+                return
+            try:
+                reply = (True, _run_task(kind, args))
+            except Exception as e:
+                reply = (False, e)
+            try:
+                conn.send(reply)
+            except (BrokenPipeError, EOFError):
+                return
+            except Exception as e:  # a result or an exception which cannot be pickled
+                conn.send((False, RuntimeError(f"{type(e).__name__}: {e} (sending the result of a {kind} task)")))
+    except KeyboardInterrupt:
+        pass
+
+
+class _WorkerPool:
+    """The worker processes of ChamberTracer. Unlike ProcessPoolExecutor, the pool can be closed at any moment
+    without waiting for the tasks in progress, so that the limits of the tracer act at once: every worker has its
+    own pipe and no queue or lock is shared, so killing a worker cannot block anything. (A worker of a
+    ProcessPoolExecutor killed while it writes a result leaves a partial message in the queue shared by all, on
+    which the executor waits forever.)
+
+    submit() returns a Future; the results are received, and the futures set, only in wait(). A worker has at most
+    two tasks at a time: one is sent to a free worker whatever its size (the worker is reading), and a second one
+    behind it only if it is small enough to fit in the buffer of the pipe, so that a send never blocks while the
+    worker itself waits to send a large result. The second task keeps the worker busy while the main process
+    handles the results."""
+
+    AHEAD = 1 << 14   # the largest pickled task sent to a busy worker
+
+    def __init__(self, workers: int, *initargs):
+        ctx = multiprocessing.get_context()
+        fork = ctx.get_start_method() == "fork"
+        self._workers = []      # [process, connection, the futures of its tasks, in the order sent]
+        self._queue = deque()   # (future, pickled task) not sent yet
+        self._closed = False
+        try:
+            for _ in range(workers):
+                mine, theirs = ctx.Pipe()
+                inherited = [w[1] for w in self._workers] + [mine] if fork else []
+                process = ctx.Process(target=_worker_main, args=(theirs, initargs, inherited), daemon=True)
+                process.start()
+                theirs.close()
+                self._workers.append([process, mine, deque()])
+        except BaseException:
+            self.shutdown()
+            raise
+
+    def submit(self, fn, kind, args) -> Future:
+        """Queues the task _run_task(kind, args) (fn, as for an executor, must be _run_task)."""
+        if fn is not _run_task:
+            raise ValueError("_WorkerPool only runs _run_task")
+        future = Future()
+        self._queue.append((future, pickle.dumps((kind, args), pickle.HIGHEST_PROTOCOL)))
+        self._send()
+        return future
+
+    def _send(self):
+        """Sends the queued tasks to the free workers, then a second task to the busy ones."""
+        for depth in (0, 1):
+            for worker in self._workers:
+                if not self._queue:
+                    return
+                if len(worker[2]) == depth and (depth == 0 or len(self._queue[0][1]) <= self.AHEAD):
+                    future, data = self._queue.popleft()
+                    try:
+                        worker[1].send_bytes(data)
+                    except (BrokenPipeError, OSError) as e:
+                        raise RuntimeError("A worker process of the tracer has died (killed, or out of memory?)") from e
+                    worker[2].append(future)
+
+    def wait(self, timeout: float = None):
+        """Waits until a result has arrived (at most timeout seconds), and sets the futures of the results
+        received so far."""
+        busy = {worker[1]: worker for worker in self._workers if worker[2]}
+        if not busy:
+            return
+        for conn in multiprocessing.connection.wait(list(busy), timeout):
+            try:
+                ok, value = conn.recv()
+            except (EOFError, OSError) as e:
+                raise RuntimeError("A worker process of the tracer has died (killed, or out of memory?)") from e
+            future = busy[conn][2].popleft()
+            if ok:
+                future.set_result(value)
+            else:
+                future.set_exception(value)
+        self._send()
+
+    def shutdown(self, wait=True, cancel_futures=True):
+        """Kills the workers, whatever they are doing; the futures not set are cancelled."""
+        if self._closed:
+            return
+        self._closed = True
+        for process, conn, futures in self._workers:
+            try:
+                process.kill()
+            except Exception:
+                pass
+            conn.close()
+            for future in futures:
+                future.cancel()
+        for future, _ in self._queue:
+            future.cancel()
+        self._queue.clear()
+        for process, _, _ in self._workers:
+            process.join()
+
+
 class _InlineExecutor:
     """A stand-in for ProcessPoolExecutor running the tasks immediately in this process."""
 
-    def __init__(self, gram, max_steps, cpp=True):
-        _init_worker(gram, max_steps, cpp)
+    def __init__(self, gram, max_steps, cpp=True, budget=...):
+        _init_worker(gram, max_steps, cpp, budget)
 
     def submit(self, fn, *args):
         future = Future()
@@ -595,6 +727,9 @@ class _InlineExecutor:
         except Exception as e:
             future.set_exception(e)
         return future
+
+    def wait(self, timeout=None):
+        pass
 
     def shutdown(self, wait=True, cancel_futures=False):
         pass
@@ -614,6 +749,75 @@ def _edge_hash(E: int) -> int:
                           "little")
 
 
+class _Predictors:
+    """Chooses the known walls sent with an edge task. They only predict the end of the edge (see trace_ray), and
+    sending all of them costs a time proportional to their number for every edge (and the C++ path is lost for
+    all the edges as soon as one wall does not fit in 64 bits). With more than limit walls (None: no limit), only
+    the walls of the start vertex are sent, and the walls which share a known vertex with every wall of the edge:
+    the walls of the end are among these, if the end or its neighbours on the faces through the edge are known."""
+
+    def __init__(self, limit: int = None):
+        self.limit = limit
+        self.adjacent: List[int] = []  # for each wall, the mask of the walls sharing a known vertex with it
+
+    def add_vertex(self, S: int):
+        """Records a vertex with the wall mask S."""
+        if S.bit_length() > len(self.adjacent):
+            self.adjacent.extend([0] * (S.bit_length() - len(self.adjacent)))
+        for i in _bits(S):
+            self.adjacent[i] |= S
+
+    def select(self, wall_keys: list, S: int, E: int) -> list:
+        """The walls to send with the edge with the wall mask E from the vertex with the wall mask S."""
+        if self.limit is None or len(wall_keys) <= self.limit:
+            return list(wall_keys)
+        near = None
+        for i in _bits(E):
+            near = self.adjacent[i] if near is None else near & self.adjacent[i]
+        chosen = list(_bits(S)) + list(_bits((near or 0) & ~S))
+        return [wall_keys[i] for i in chosen[:self.limit]]
+
+
+class _CuspEdges:
+    """The edges at a cusp, as the sequence of the masks of their dropped walls: one wall from each component of
+    the diagram of the cusp, in the order of itertools.product over the components (as cusp_edges). Only the
+    components are stored (lists of wall indices): a cusp can have thousands of edges (12288 for a cusp with 27
+    walls of U + 7 A_2), and a mask takes one bit for every known wall."""
+    __slots__ = ("comps", "size")
+
+    def __init__(self, comps):
+        self.comps = [tuple(int(i) for i in comp) for comp in comps]
+        self.size = math.prod(len(comp) for comp in self.comps)
+
+    def __len__(self) -> int:
+        return self.size
+
+    def __getitem__(self, j: int) -> int:
+        if not 0 <= j < self.size:
+            raise IndexError(j)
+        D = 0
+        for comp in reversed(self.comps):
+            j, r = divmod(j, len(comp))
+            D |= 1 << comp[r]
+        return D
+
+    def __iter__(self):
+        for dropped in product(*self.comps):
+            yield sum(1 << i for i in dropped)
+
+    def position(self, D: int):
+        """The position of the mask D of dropped walls, or None if it is not one wall from each component."""
+        if D.bit_count() != len(self.comps):
+            return None
+        j = 0
+        for comp in self.comps:
+            hit = [r for r, i in enumerate(comp) if D >> i & 1]
+            if len(hit) != 1:
+                return None
+            j = j * len(comp) + hit[0]
+        return j
+
+
 _SHIFT = 24  # a queue entry is (vertex id << _SHIFT) | j
 
 
@@ -626,27 +830,44 @@ class ChamberTracer:
     vertices and edges are built on first access from the compact registries kept during the traversal.
 
     With cpp (the default), the edges are traced by the C++ module edge_cpp when possible (see _task_edge).
-    With threads > 1, the edges and the new cusps are processed by a pool of worker processes: the main process
-    only keeps the registries and the queue. The order in which the edges are traced does not change the result
-    (the known walls only predict the ends, which are certified by the searches), but it changes how soon the walls
-    are found: order="random" (the default; reproducible from seed) takes a random edge of the queue, "dfs" the last
-    one and "bfs" the first one. With the random order, the explored part grows in all directions and reaches the
-    distant walls early: all the walls of I_{1,19} after 2-4 thousand edges of 292340 (the depth-first order: more
-    than 40000, breadth-first: 19000).
+    With threads > 1, the edges and the new cusps are processed by a pool of worker processes (_WorkerPool): the
+    main process only keeps the registries and the queue. The order in which the edges are traced does not change
+    the result (the known walls only predict the ends, which are certified by the searches), but it changes how soon
+    the walls are found: order="random" (the default; reproducible from seed) takes a random edge of the queue,
+    "dfs" the last one and "bfs" the first one. With the random order, the explored part grows in all directions
+    and reaches the distant walls early: all the walls of I_{1,19} after 2-4 thousand edges of 292340 (the
+    depth-first order: more than 40000, breadth-first: 19000).
 
     cpp_errors lists the edges (start, walls, dropped walls) and the cusps (cusp, walls of the incoming edge, point
     on it) on which a consistency check failed in C++, computed again in Python. If a task fails, its input is
     saved to a JSON file named in the error, to reproduce it.
 
     diagram is the WallDiagram of the walls found so far (their Gram matrix and Coxeter diagram), with the same
-    indices as walls. With symmetry (needs pynauty), the symmetry group of the known walls (coxeter.py) is reported
-    with the progress whenever the number of walls has changed, and returned in the result under "symmetry"
-    (a ChamberSymmetry; the symmetry group of the chamber, since the walls are then complete).
+    indices as walls. It is built when it is first used, and extended at each later use: the traversal itself does
+    not need it, and the Gram matrix of k walls has k^2 entries (several GB for 10^4 walls). With symmetry (needs
+    pynauty), the symmetry group of the known walls (coxeter.py) is reported with the progress whenever the number
+    of walls has changed, and returned in the result under "symmetry" (a ChamberSymmetry; the symmetry group of the
+    chamber, since the walls are then complete). With more than symmetry_max_walls walls (default 1000; None: no
+    bound) the symmetries are not computed by run(), since their cost grows faster than the square of the number
+    of walls (3000 walls: 25 s and 3 GB); symmetries() still computes them on request.
 
-    With max_walls, the traversal stops as soon as that many walls are known (e.g. all the walls, to certify the
-    chamber by orbits, see vinberg.orbits): run() then returns the walls found so far, the vertices and cusps found
-    so far, "edges": None and "complete": False (the consistency checks are skipped; a complete run has
-    "complete": True).
+    The limits. The traversal stops as soon as
+        max_walls walls are known (e.g. all the walls, to certify the chamber by orbits, see vinberg.orbits; the
+            walls of the last vertex are all kept, so there can be a few more),
+        more than max_vertices vertices and cusps are known, or
+        max_seconds seconds have passed since the start of run().
+    run() then returns the walls found so far, the vertices and cusps found so far, "edges": None,
+    "complete": False and the reason under "stopped": "max_walls", "max_vertices", "max_seconds", "callback" (see
+    run) or "search_budget" (a root search listed more vectors than enumeration.root_search_budget()). The
+    consistency checks are skipped. A complete run has "complete": True and "stopped": None. With threads > 1,
+    the worker processes are killed at the stop, without waiting for their edges (see _WorkerPool), so the limits
+    act at once. With threads = 1 they are checked between two edges, and the descent to the start vertex is not
+    interrupted in either case. The memory of a single search is only bounded by the search budget: for a lattice
+    which may not be reflective, also run the process itself with a memory limit.
+
+    task_walls (default 256) bounds the number of known walls sent with an edge to predict its end: up to that many
+    walls all of them are sent, beyond only the walls close to the edge (see _Predictors); None sends all the walls
+    always. The result does not depend on it.
 
     With walls_file, the walls found so far are saved there (JSON, with the Gram matrix, base, chamber and seed;
     see load_walls) at each progress report where their number has changed, and at the end: e.g. to certify the
@@ -660,7 +881,8 @@ class ChamberTracer:
 
     def __init__(self, L: Lattice, base: List[int] | IMat = None, chamber: List[int] | IMat = None,
                  max_vertices: int = None, max_steps: int = None, seed: int = 0, threads: int = 1, cpp: bool = True,
-                 symmetry: bool = False, walls_file: str = None, order: str = "random", max_walls: int = None):
+                 symmetry: bool = False, walls_file: str = None, order: str = "random", max_walls: int = None,
+                 max_seconds: float = None, symmetry_max_walls: int = 1000, task_walls: int = 256):
         if L.signature[0] != 1 or L.signature[1] == 0:
             raise ValueError("The lattice should be of signature (1, n) with n > 0")
         self.L = L
@@ -675,8 +897,7 @@ class ChamberTracer:
         self._walls: List[int] = []
         self._ideal = bytearray()
         self._done: List[int] = []
-        self._drops: Dict[int, List[int]] = {}       # cusp id -> the masks of the dropped walls of its edges
-        self._drop_pos: Dict[int, Dict[int, int]] = {}  # cusp id -> {dropped mask: position}
+        self._drops: Dict[int, _CuspEdges] = {}      # cusp id -> the masks of the dropped walls of its edges
         # The tree of the traversal: for each vertex, the vertex from which it was first reached and the label of
         # that edge there (-1 for the start), to reconstruct paths (see path)
         self._parent = array("q")
@@ -687,11 +908,14 @@ class ChamberTracer:
         self._fmt = f"<{self.n}q"
         self.max_vertices = max_vertices
         self.max_walls = max_walls
+        self.max_seconds = max_seconds
+        self.symmetry_max_walls = symmetry_max_walls
+        self._predictors = _Predictors(task_walls)
         self.max_steps = max_steps
         self.threads = threads
         self.cpp = cpp
         self.cpp_errors: List[dict] = []
-        self.diagram = WallDiagram(L)
+        self._diagram = None
         self.symmetry = symmetry
         if symmetry:
             from lattice.vinberg import coxeter
@@ -704,8 +928,8 @@ class ChamberTracer:
         self.seed = seed
         self.walls_file = walls_file
         if base is None:
-            from lattice.vinberg.algorithm import Vinberg
-            base = Vinberg(L).base
+            from lattice.vinberg.algorithm import default_base
+            base = default_base(L)
         self.base = _prim(base)
         if L.square(self.base) <= 0:
             raise ValueError("The base point must have a positive square")
@@ -719,9 +943,17 @@ class ChamberTracer:
                 self.wall_index[k] = len(self.walls)
                 self.walls.append(imat(list(k)))
                 self.wall_keys.append(k)
-                self.diagram.add([k])
             mask |= 1 << self.wall_index[k]
         return mask
+
+    @property
+    def diagram(self) -> WallDiagram:
+        """The WallDiagram of the walls found so far, built or extended on access."""
+        if self._diagram is None:
+            self._diagram = WallDiagram(self.L)
+        if len(self._diagram) < len(self.wall_keys):
+            self._diagram.add(self.wall_keys[len(self._diagram):])
+        return self._diagram
 
     def save_walls(self, path: str = None):
         """Writes the walls found so far to path (default: walls_file), atomically; see load_walls."""
@@ -737,12 +969,21 @@ class ChamberTracer:
     def symmetries(self):
         """The symmetries in O(L) of the polyhedron of the walls found so far (coxeter.WallDiagram.symmetries), or
         None while they do not span the space."""
-        if self.diagram.rank() < self.n:
+        D = self.diagram
+        if D.rank() < self.n:
             return None
-        return self.diagram.symmetries(self.base)
+        return D.symmetries(self.base)
 
-    def _report_symmetries(self, start: float):
-        S = self.symmetries()
+    def _symmetries_allowed(self) -> bool:
+        return self.symmetry_max_walls is None or len(self.walls) <= self.symmetry_max_walls
+
+    def _report_symmetries(self, start: float, S=None):
+        if not self._symmetries_allowed():
+            print(f"[{time.perf_counter() - start:.0f} s] symmetries not computed: more than "
+                  f"{self.symmetry_max_walls} walls (symmetry_max_walls)", flush=True)
+            return
+        if S is None:
+            S = self.symmetries()
         if S is not None:
             sizes = sorted((len(o) for o in S.wall_orbits), reverse=True)
             # The sizes with multiplicities: [168, 42], [3 x 5, 1 x 2]
@@ -769,7 +1010,7 @@ class ChamberTracer:
         return [(i, S & ~(1 << i)) for i in _bits(S)]
 
     def _register(self, key, walls, ideal: bool, drops=None, reached=(), parent=None) -> int:
-        """Registers a new vertex with its walls (for a cusp, with the masks of the dropped walls of its edges);
+        """Registers a new vertex with its walls (for a cusp, with its edges, a _CuspEdges);
         the edges by which it was reached (wall masks) are marked, the others are returned to be queued. parent:
         (vertex id, wall mask) of the edge by which it was first reached."""
         vid = len(self._keys)
@@ -782,16 +1023,14 @@ class ChamberTracer:
         self._ids[key] = vid
         self._keys.append(key)
         self._walls.append(self._add_walls(walls))
+        self._predictors.add_vertex(self._walls[vid])
         self._ideal.append(ideal)
         self._done.append(0)
         if ideal:
             self._cusps += 1
             self._drops[vid] = drops
-            self._drop_pos[vid] = {D: j for j, D in enumerate(drops)}
         elif self._walls[vid].bit_count() != self.n - 1:
             raise RuntimeError("A finite vertex does not have n - 1 walls")
-        if self.max_vertices is not None and len(self._keys) > self.max_vertices:
-            raise RuntimeError(f"More than {self.max_vertices} vertices")
         edges = self._local_edges(vid)
         self._local += len(edges)
         for _, E in edges:
@@ -811,7 +1050,7 @@ class ChamberTracer:
         if E & ~S:
             raise RuntimeError("An edge ends at a vertex not containing its walls")
         if self._ideal[vid]:
-            j = self._drop_pos[vid].get(S & ~E)
+            j = self._drops[vid].position(S & ~E)
             if j is None:
                 raise RuntimeError("An edge ends at a cusp which does not have it")
         else:
@@ -838,7 +1077,7 @@ class ChamberTracer:
         vertex, its walls and whether it is ideal."""
         L = self.L
         q = self.base
-        roots = roots_by_height(L, q, 0)
+        roots = point_roots(L, q)
         if roots:
             direction = self.chamber
             if direction is None:
@@ -877,16 +1116,17 @@ class ChamberTracer:
     def run(self, progress: bool = False, progress_interval: float = 10, callback=None,
             callback_interval: float = 10) -> dict:
         """Traces the chamber; returns a summary dictionary (also stored in self.result). callback(tracer), if given,
-        is called every callback_interval seconds (e.g. to look for non-reflectivity certificates, see
-        vinberg.nonreflective); if it returns True, the traversal stops (as with max_walls: "complete": False)."""
+        is called every callback_interval seconds, between two edges (e.g. to look for non-reflectivity certificates,
+        see vinberg.nonreflective); if it returns True, the traversal stops (as with the limits: "complete": False,
+        "stopped": "callback")."""
         L = self.L
         start = last = time.perf_counter()
         gram = [[int(x) for x in row] for row in L.A.tolist()]
+        budget = root_search_budget()
         if self.threads > 1:
-            executor = ProcessPoolExecutor(max_workers=self.threads, initializer=_init_worker,
-                                           initargs=(gram, self.max_steps, self.cpp))
+            executor = _WorkerPool(self.threads, gram, self.max_steps, self.cpp, budget)
         else:
-            executor = _InlineExecutor(gram, self.max_steps, self.cpp)
+            executor = _InlineExecutor(gram, self.max_steps, self.cpp, budget)
         pending = {}                 # future -> (kind, data)
         waiting_parent = {}          # new cusp key -> (vertex id, wall mask) of the first edge reaching it
         waiting = {}                 # new cusp key -> the wall masks of the edges reaching it, while its walls
@@ -895,8 +1135,18 @@ class ChamberTracer:
         order_rng = random.Random(f"order {self.seed}")
         traced = 0
         reported = 0                 # the number of walls at the last report of the symmetries
-        stopped = False              # stopped by max_walls
+        stopped = None               # the reason, if the traversal is stopped before its end
         window = 4 * max(self.threads, 1)
+
+        def limit():
+            """The limit which is reached, if any."""
+            if self.max_walls is not None and len(self.walls) >= self.max_walls:
+                return "max_walls"
+            if self.max_vertices is not None and len(self._keys) > self.max_vertices:
+                return "max_vertices"
+            if self.max_seconds is not None and time.perf_counter() - start >= self.max_seconds:
+                return "max_seconds"
+            return None
 
         def submit(kind, args, data):
             pending[executor.submit(_run_task, kind, args)] = (kind, data, args)
@@ -944,35 +1194,36 @@ class ChamberTracer:
                 waiting_parent[key] = (vid, E)
                 a = self._vector(vid)
                 m = a if not self._ideal[vid] else tuple(x + y for x, y in zip(a, end))
-                submit("cusp", (tuple(end), [self.wall_keys[i] for i in _bits(E)], m), key)
+                submit("cusp components", (tuple(end), [self.wall_keys[i] for i in _bits(E)], m), key)
             else:
                 queue.extend(self._register(key, [self.wall_keys[i] for i in _bits(E)] + [alpha], False,
                                             reached=[E], parent=(vid, E)))
 
-        def new_cusp(key, walls, drops, reached=(), parent=None):
-            """Registers a cusp with its walls and its edges (the positions in walls of the dropped walls)."""
+        def new_cusp(key, walls, comps, reached=(), parent=None):
+            """Registers a cusp with its walls and the components of its diagram (positions in walls), which give
+            its edges."""
             self._add_walls(walls)
             S = [self.wall_index[_key(w)] for w in walls]
-            masks = [sum(1 << S[i] for i in d) for d in drops]
-            queue.extend(self._register(key, walls, True, drops=masks, reached=reached, parent=parent))
+            edges = _CuspEdges([[S[i] for i in comp] for comp in comps])
+            queue.extend(self._register(key, walls, True, drops=edges, reached=reached, parent=parent))
 
         # The start vertex (in this process)
         v, walls, ideal = self._descend()
         first = _key(v)
         if ideal:
-            new_cusp(self._pack(first), [_key(w) for w in walls], [d for d, _ in cusp_edges(L, v, walls)])
+            new_cusp(self._pack(first), [_key(w) for w in walls], cusp_components(L, v, walls))
         else:
             queue.extend(self._register(self._pack(first), [_key(w) for w in walls], False))
         try:
             last_callback = time.perf_counter()
             while len(queue) > head or pending:
-                if self.max_walls is not None and len(self.walls) >= self.max_walls:
-                    stopped = True
+                stopped = limit()
+                if stopped:
                     break
                 if callback is not None and time.perf_counter() - last_callback >= callback_interval:
                     last_callback = time.perf_counter()
                     if callback(self):
-                        stopped = True
+                        stopped = "callback"
                         break
                 while len(queue) > head and len(pending) < window:
                     entry = take()
@@ -982,15 +1233,28 @@ class ChamberTracer:
                     D = self._drops[vid][j] if self._ideal[vid] else 1 << j
                     E = self._walls[vid] & ~D
                     args = (self._vector(vid), [self.wall_keys[i] for i in _bits(E)],
-                            [self.wall_keys[i] for i in _bits(D)], list(self.wall_keys))
+                            [self.wall_keys[i] for i in _bits(D)],
+                            self._predictors.select(self.wall_keys, self._walls[vid], E))
                     submit("edge", args, (vid, E))
                 if not pending:
                     break
-                done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
-                for future in [f for f in pending if f in done]:  # in the order of submission (reproducible)
+                timeout = None
+                if self.max_seconds is not None:
+                    timeout = max(0.0, start + self.max_seconds - time.perf_counter())
+                executor.wait(timeout)
+                for future in [f for f in pending if f.done()]:  # in the order of submission (reproducible)
+                    # The walls and the vertices are counted after every result: a cusp can bring many walls
+                    stopped = limit()
+                    if stopped:
+                        break
                     kind, data, args = pending.pop(future)
                     try:
                         result = future.result()
+                    except SearchBudgetExceeded as e:
+                        stopped = "search_budget"
+                        if progress:
+                            print(f"A root search exceeded its budget in a {kind} task ({e})", flush=True)
+                        break
                     except Exception as e:
                         failed(kind, args, e)
                     if kind == "edge":
@@ -1003,13 +1267,15 @@ class ChamberTracer:
                                 print(f"C++ failed on an edge ({error}), traced again in Python", flush=True)
                         end_reached(*data, end, ideal, alpha)
                     else:
-                        walls, drops, error = result
+                        walls, comps, error = result
                         if error is not None:
                             self.cpp_errors.append({"cusp": args[0], "walls": args[1], "point": args[2],
                                                     "error": error})
                             if progress:
                                 print(f"C++ failed on a cusp ({error}), computed again in Python", flush=True)
-                        new_cusp(data, walls, drops, reached=waiting.pop(data), parent=waiting_parent.pop(data))
+                        new_cusp(data, walls, comps, reached=waiting.pop(data), parent=waiting_parent.pop(data))
+                if stopped:
+                    break
                 now = time.perf_counter()
                 if progress and now - last >= progress_interval:
                     last = now
@@ -1023,26 +1289,26 @@ class ChamberTracer:
                         if self.symmetry:
                             self._report_symmetries(start)
         finally:
-            executor.shutdown(wait=True, cancel_futures=True)
+            executor.shutdown()  # the workers are killed: the edges in progress are not waited for
         if not stopped:
             self._check()
         if self.walls_file:
             self.save_walls()
         self.result = {"walls": self.walls, "vertices": len(self._keys) - self._cusps, "cusps": self._cusps,
                        "edges": None if stopped else self._local // 2, "traced": traced, "complete": not stopped,
-                       "cpp_errors": len(self.cpp_errors), "start": first,
+                       "stopped": stopped, "cpp_errors": len(self.cpp_errors), "start": first,
                        "seconds": round(time.perf_counter() - start, 3)}
         if progress and stopped:
-            print(f"[{self.result['seconds']:.0f} s] stopped at {len(self.walls)} walls (max_walls or callback): "
+            print(f"[{self.result['seconds']:.0f} s] stopped at {len(self.walls)} walls ({stopped}): "
                   f"{self.result['vertices']} vertices, {self.result['cusps']} cusps, {traced} edges traced so far",
                   flush=True)
         elif progress:
             print(f"[{self.result['seconds']:.0f} s] done: {len(self.walls)} walls, {self.result['vertices']} vertices, "
                   f"{self.result['cusps']} cusps, {self.result['edges']} edges", flush=True)
         if self.symmetry:
-            self.result["symmetry"] = self.symmetries()
+            self.result["symmetry"] = self.symmetries() if self._symmetries_allowed() else None
             if progress:
-                self._report_symmetries(start)
+                self._report_symmetries(start, self.result["symmetry"])
         return self.result
 
     def _check(self):

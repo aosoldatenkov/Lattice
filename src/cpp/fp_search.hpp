@@ -5,7 +5,17 @@
 #include <cmath>
 #include <climits>
 #include <stdexcept>
+#include <string>
 #include <algorithm>
+
+
+// Thrown by FPSearch::search_all when more vectors are found than its budget allows
+// (Python: lattice.enumeration.SearchBudgetExceeded, see search_budget.hpp)
+class SearchBudgetExceeded : public std::runtime_error {
+public:
+    explicit SearchBudgetExceeded(long budget)
+        : std::runtime_error("more than " + std::to_string(budget) + " vectors in a search") {}
+};
 
 
 // Fincke-Pohst search for the integer vectors x with lbound < (x + b)^T A (x + b) <= ubound,
@@ -138,12 +148,16 @@ public:
         return vecs;
     }
 
-    // All the remaining vectors
-    std::vector<std::vector<long>> search_all() {
+    // All the remaining vectors. With max_vectors >= 0, throws SearchBudgetExceeded as soon as more than
+    // max_vectors of them are found (a bound on the memory of the list; the search cannot be resumed then)
+    std::vector<std::vector<long>> search_all(long max_vectors = -1) {
         std::vector<std::vector<long>> vecs;
         while (!exhausted()) {
-            auto batch = batch_search(1 << 16);
+            long size = 1 << 16;
+            if (max_vectors >= 0) size = std::min(size, max_vectors - static_cast<long>(vecs.size()) + 1);
+            auto batch = batch_search(static_cast<int>(size));
             vecs.insert(vecs.end(), batch.begin(), batch.end());
+            if (max_vectors >= 0 && static_cast<long>(vecs.size()) > max_vectors) throw SearchBudgetExceeded(max_vectors);
         }
         return vecs;
     }

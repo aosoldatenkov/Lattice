@@ -68,7 +68,8 @@ def iter_roots(L: Lattice, base: IMat, height: int, threads: int = 1, chunk: int
     V = Vinberg(L, base=base, h_batch=threads)
     B, _ = imat2flz(V.basis).inv().numer_denom()
     beta = (imat2flz(V.base) * B).tolist()[0]
-    VS = vsearch_cpp.VSearchCpp(V.M.A.tolist(), beta, [0] * L.rank, 2 * V.M.exp + 0.5, threads, False, True)
+    VS = vsearch_cpp.VSearchCpp(V.M.A.tolist(), beta, [0] * L.rank, 2 * V.M.exp + 0.5, threads, False, True,
+                                V.sublattices)
     basis = np.array(V.basis.tolist(), dtype=object)
     while True:
         VS.run(chunk, batch)

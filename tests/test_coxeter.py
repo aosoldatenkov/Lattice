@@ -74,6 +74,18 @@ def test_tracer_reports_symmetries(capsys):
     assert "symmetries of the 10 walls: order 6, 4 orbits of walls [3 x 3, 1]" in capsys.readouterr().out
 
 
+def test_symmetry_max_walls(capsys):
+    """With more walls than symmetry_max_walls, run() does not compute the symmetries; symmetries() still does."""
+    L = U_lat() + A2 + A2 + A2
+    tracer = ChamberTracer(L, symmetry=True, symmetry_max_walls=9)
+    res = tracer.run(progress=True, progress_interval=0)
+    assert res["complete"] is True and res["symmetry"] is None
+    assert "symmetries not computed: more than 9 walls" in capsys.readouterr().out
+    assert tracer.symmetries().order == 6
+    assert ChamberTracer(L, symmetry=True, symmetry_max_walls=10).run()["symmetry"].order == 6
+    assert ChamberTracer(L, symmetry=True, symmetry_max_walls=None).run()["symmetry"].order == 6
+
+
 @pytest.mark.parametrize("k, labels, expected", [
     (3, {(0, 1): 3, (1, 2): 3}, ["A_3"]),
     (4, {(0, 1): 3, (1, 2): 3, (2, 3): 4}, ["B_4"]),

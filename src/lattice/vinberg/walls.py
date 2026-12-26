@@ -5,9 +5,61 @@ import numpy as np
 from lattice._matrix import IMat, imat, imat_diag, imat2flz, nrows, flq2imat, inv2x2, euclid
 from lattice.lattice import Lattice
 from lattice.binary import BinLattice
-from lattice.enumeration import FPSearch
-from lattice.vinberg.edges import lll_negative_definite
+from lattice.enumeration import FPSearch, _budget_arg
+from lattice.vinberg.edges import lll_negative_definite, divisors
 from lattice.vinberg.algorithm import Vinberg
+
+
+def point_roots(L: Lattice, q: IMat) -> List[IMat]:
+    """The roots of L orthogonal to the vector q with (q, q) > 0, both signs: the roots whose mirrors pass
+    through the point q of the hyperbolic space. They form a finite root system.
+
+    A root r with -(r, r) = b has (r, L) = k Z with k = b or k = b / 2: b divides 2 (r, L), and (r, L)
+    contains (r, r). As r is primitive, r / k has order k in the discriminant group, so k divides exp(L).
+    Hence r lies in L_k = {x in L : (x, L) in k Z}, and for each divisor k of exp(L) the vectors x of the
+    negative definite lattice L_k cap q^perp with k <= -(x, x) <= 2k are enumerated; a root is kept for
+    the k that generates (r, L). The search at height 0 of VSearchCpp (certify.roots_by_height) lists
+    instead all the vectors of q^perp of norm at most 2 exp(L), whose number grows as
+    (2 exp(L))^((n - 1) / 2): e.g. about 6 * 10^9 vectors for U + A_2 + A_3 + A_4 (rank 11, exp 60) at
+    q = e + f, against the 52 vectors (all of them roots) listed here. The bounds keep a margin of 0.5
+    from the integer values of -(x, x)."""
+    if L.signature[0] != 1:
+        raise ValueError("The lattice must be of signature (1, n)")
+    q = imat([int(x) for x in q])
+    if L.square(q) <= 0:
+        raise ValueError("The vector q must have a positive square")
+    n = L.rank
+    N = L.complement([q])
+    if nrows(N) != n - 1:
+        raise ValueError("Error constructing the orthogonal complement")
+    N = lll_negative_definite(L, imat([[int(x) for x in row] for row in N]))
+    A = np.array(L.A.tolist(), dtype=object)
+    NA = N @ L.A  # the products of the basis of q^perp with the basis of L
+    roots = []
+    for k in divisors(L.exp):
+        if k == 1:
+            Bk = N
+        else:
+            # The x in Z^(n-1) with (x N, e_i) in k Z for all i
+            C, _ = Lattice.fibre_product(NA, k * imat_diag([1] * n))
+            Bk = lll_negative_definite(L, imat([[int(x) for x in row] for row in C]) @ N)
+        Gk = L.batch_prod(Bk, Bk)
+        fps = FPSearch(np.array(-Gk, dtype=float), np.zeros(n - 1, dtype=float), k - 0.5, 2 * k + 0.5)
+        cs = fps.search_all(_budget_arg())
+        if not cs:
+            continue
+        R = np.array(cs, dtype=object) @ np.array(Bk.tolist(), dtype=object)
+        RA = R @ A
+        norms = -(RA * R).sum(axis=1)
+        for i in range(len(cs)):
+            # (r, L) = k Z exactly (a larger divisor of exp(L) finds r again), so -(r, r) in {k, 2k} divides
+            # 2 (r, L); a non-primitive vector can pass these tests (twice a root with (r, r) = -(r, L))
+            if int(norms[i]) not in (k, 2 * k) or math.gcd(*[int(x) for x in RA[i]]) != k:
+                continue
+            if math.gcd(*[int(x) for x in R[i]]) != 1:
+                continue
+            roots.append(imat([int(x) for x in R[i]]))
+    return roots
 
 
 def cusp_root_classes(L: Lattice, v: IMat) -> List[tuple]:
@@ -54,7 +106,8 @@ def cusp_root_classes(L: Lattice, v: IMat) -> List[tuple]:
             Bk, _ = Lattice.fibre_product(G, k * imat_diag([1] * m))
             Bk = lll_negative_definite(M, imat([[int(x) for x in row] for row in Bk]))
         Gk = M.batch_prod(Bk, Bk)
-        for c in FPSearch(np.array(-Gk, dtype=float), np.zeros(m, dtype=float), d - 0.5, d + 0.5).search_all():
+        fps = FPSearch(np.array(-Gk, dtype=float), np.zeros(m, dtype=float), d - 0.5, d + 0.5)
+        for c in fps.search_all(_budget_arg()):
             vecs.append([int(x) for x in imat([int(x) for x in c]) @ Bk])
     if not vecs:
         return []

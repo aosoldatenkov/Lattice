@@ -84,6 +84,36 @@ def test_incomplete_walls(known):
     assert res["certified_order"] == 6
 
 
+def test_limits():
+    """max_walls, max_restarts and max_representatives raise LimitReached, with the reason and the known walls."""
+    from lattice.vinberg.orbits import LimitReached
+    L = U_lat() + A2 + A2 + A2
+    full = trace_chamber(L)
+    walls = full["walls"]
+    with pytest.raises(LimitReached) as e:
+        OrbitTracer(L, walls[:6], max_restarts=2).run()
+    assert e.value.reason == "max_restarts" and len(e.value.walls) == 9
+    assert set(e.value.walls) <= {tuple(int(x) for x in w) for w in walls}
+    with pytest.raises(LimitReached) as e:
+        OrbitTracer(L, walls[:6], max_walls=8).run()
+    assert e.value.reason == "max_walls" and len(e.value.walls) == 9
+    with pytest.raises(LimitReached) as e:
+        OrbitTracer(L, walls, max_representatives=1).run()
+    assert e.value.reason == "max_representatives" and isinstance(e.value, RuntimeError)
+    res = OrbitTracer(L, walls[:6], max_walls=10, max_restarts=4).run()
+    assert res["restarts"] == 4 and (res["walls"], res["edges"]) == (10, full["edges"])
+
+
+def test_task_walls():
+    """The same result when only the walls close to an edge are sent with it."""
+    L = U_lat() + D4 + D4 + D4
+    walls = trace_chamber(L)["walls"]
+    ref = OrbitTracer(L, walls, task_walls=None).run()
+    for task_walls in (0, 5):
+        res = OrbitTracer(L, walls, task_walls=task_walls).run()
+        assert all(res[k] == ref[k] for k in ("walls", "vertices", "cusps", "edges", "orbits", "certified_order"))
+
+
 def test_walls_of_another_chamber():
     L = U_lat() + A2 + A2 + A2
     walls = trace_chamber(L)["walls"]

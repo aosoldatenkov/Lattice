@@ -100,8 +100,199 @@ def test_check_detects_missing_edges():
 
 
 def test_max_vertices():
-    with pytest.raises(RuntimeError):
-        trace_chamber(I_lat(1, 9), base=[1] + [0] * 9, max_vertices=2)
+    """More than max_vertices vertices: a partial result with the reason, not an error."""
+    L, base = I_lat(1, 9), [1] + [0] * 9
+    full = trace_chamber(L, base=base)
+    assert full["complete"] is True and full["stopped"] is None
+    res = trace_chamber(L, base=base, max_vertices=2)
+    assert res["complete"] is False and res["stopped"] == "max_vertices" and res["edges"] is None
+    assert 2 < res["vertices"] + res["cusps"] <= 4 and keys(res["walls"]) <= keys(full["walls"])
+    # As many vertices as allowed: a complete run
+    res = trace_chamber(L, base=base, max_vertices=full["vertices"] + full["cusps"])
+    assert res["complete"] is True and res["edges"] == full["edges"]
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+def test_max_seconds(threads):
+    """The time limit stops the run with a partial result."""
+    L = I_lat(1, 14)
+    res = trace_chamber(L, base=[1] + [0] * 14, threads=threads, max_seconds=0)
+    assert res["complete"] is False and res["stopped"] == "max_seconds" and res["edges"] is None
+    assert res["vertices"] + res["cusps"] >= 1 and res["seconds"] < 20
+    res = trace_chamber(I_lat(1, 5), base=[1] + [0] * 5, threads=threads, max_seconds=600)
+    assert res["complete"] is True and res["stopped"] is None
+
+
+def test_worker_pool():
+    """The pool of ChamberTracer: results and exceptions through the futures, more tasks than workers; closing it
+    kills the workers at once, and a dead worker is an error."""
+    import multiprocessing
+    import time
+    from lattice.vinberg import trace
+    L = I_lat(1, 4)
+    gram = [[int(x) for x in row] for row in L.A.tolist()]
+    part = trace_chamber(L, base=[1, 0, 0, 0, 0], max_vertices=2)["tracer"]
+    tasks = []
+    for vid in range(len(part._keys)):
+        for j, E in part._local_edges(vid):
+            D = part._drops[vid][j] if part._ideal[vid] else 1 << j
+            tasks.append((part._vector(vid), [part.wall_keys[i] for i in trace._bits(E)],
+                          [part.wall_keys[i] for i in trace._bits(D)], list(part.wall_keys)))
+    tasks = tasks * 5
+    inline = trace._InlineExecutor(gram, None)
+    expected = [inline.submit(trace._run_task, "edge", args).result() for args in tasks]
+    pool = trace._WorkerPool(2, gram, None)
+    try:
+        futures = [pool.submit(trace._run_task, "edge", args) for args in tasks]
+        bad = pool.submit(trace._run_task, "edge", ("not a task",))
+        while not all(f.done() for f in futures + [bad]):
+            pool.wait()
+        assert [f.result() for f in futures] == expected
+        with pytest.raises(Exception):
+            bad.result()
+        with pytest.raises(ValueError):
+            pool.submit(len, "edge", tasks[0])
+        # A worker which dies: an error, not a wait for ever
+        pool._workers[0][0].kill()
+        pool._workers[0][0].join()
+        with pytest.raises(RuntimeError, match="has died"):
+            for _ in range(10):
+                pool.submit(trace._run_task, "edge", tasks[0])
+                pool.wait(1)
+    finally:
+        start = time.perf_counter()
+        pool.shutdown()
+        pool.shutdown()
+    assert time.perf_counter() - start < 5 and not multiprocessing.active_children()
+
+
+def test_stop_does_not_wait_for_the_workers(monkeypatch):
+    """With threads > 1 the time limit acts while the workers are busy: they are killed, not waited for."""
+    import multiprocessing
+    import time
+    from lattice.vinberg import trace
+    if multiprocessing.get_start_method() != "fork":
+        pytest.skip("the slow task is passed to the workers by fork")
+    task_edge = trace._task_edge
+
+    def slow(*args, **kwargs):
+        time.sleep(60)
+        return task_edge(*args, **kwargs)
+
+    monkeypatch.setattr(trace, "_task_edge", slow)
+    start = time.perf_counter()
+    res = trace_chamber(I_lat(1, 6), base=[1] + [0] * 6, threads=3, max_seconds=0.5)
+    assert res["stopped"] == "max_seconds" and res["traced"] == 0 and time.perf_counter() - start < 10
+    assert not multiprocessing.active_children()
+
+
+def test_cusp_edges():
+    """The edges at a cusp from the components of its diagram: the masks in the order of itertools.product."""
+    from itertools import product
+    from lattice.vinberg.trace import _CuspEdges
+    comps = [[5, 0, 9], [2, 70], [3], [1, 4, 6, 8]]
+    edges = _CuspEdges(comps)
+    masks = [sum(1 << i for i in d) for d in product(*comps)]
+    assert len(edges) == 24 and list(edges) == masks and [edges[j] for j in range(24)] == masks
+    assert [edges.position(D) for D in masks] == list(range(24))
+    for D in (0, masks[0] | 1 << 9, masks[0] ^ 1 << 3, masks[0] | 1 << 7, (masks[0] ^ 1 << 3) | 1 << 7):
+        assert edges.position(D) is None
+    with pytest.raises(IndexError):
+        edges[24]
+    # In a traversal with cusps: the same chamber in Python and in C++, and all the edges at a cusp traced
+    L = U_lat() + A_lat(2)(-1) + A_lat(2)(-1) + A_lat(2)(-1)
+    res = [trace_chamber(L, cpp=cpp) for cpp in (True, False)]
+    assert res[0]["cusps"] > 0 and all(r["complete"] for r in res)
+    assert [res[0][k] for k in ("vertices", "cusps", "edges")] == [res[1][k] for k in ("vertices", "cusps", "edges")]
+    tracer = res[0]["tracer"]
+    cusp = next(vid for vid in range(len(tracer._keys)) if tracer._ideal[vid])
+    assert tracer._done[cusp] == (1 << len(tracer._drops[cusp])) - 1
+
+
+def test_stopped_by_callback_and_max_walls():
+    L = U_lat() + A_lat(2)(-1) + A_lat(2)(-1) + A_lat(2)(-1)
+    res = ChamberTracer(L).run(callback=lambda tracer: len(tracer.walls) >= 7, callback_interval=0)
+    assert res["complete"] is False and res["stopped"] == "callback"
+    assert trace_chamber(L, max_walls=8)["stopped"] == "max_walls"
+
+
+def test_max_walls_counted_after_every_result():
+    """The wall limit is checked after each result, so it is exceeded by the walls of one vertex at most (the
+    results of a whole batch of workers were added before)."""
+    L = U_lat() + A_lat(2)(-1) * 7   # not reflective... with cusps of 21 walls
+    for threads in (1, 4):
+        res = trace_chamber(L, threads=threads, max_walls=40)
+        assert res["stopped"] == "max_walls" and 40 <= len(res["walls"]) < 40 + 21
+
+
+def test_lazy_diagram():
+    """The Gram matrix of the walls is only built when the diagram is used, and extended at the next use."""
+    L = U_lat() + A_lat(2)(-1) + A_lat(2)(-1) + A_lat(2)(-1)
+    tracer = ChamberTracer(L, max_walls=6)
+    tracer.run()
+    assert tracer._diagram is None
+    k = len(tracer.walls)
+    assert len(tracer.diagram) == k and tracer._diagram is not None
+    tracer.max_walls = None
+    full = trace_chamber(L)
+    tracer._add_walls([w for w in full["walls"]])
+    D = tracer.diagram
+    assert len(D) == len(tracer.walls) == 10 and D.walls == tracer.wall_keys
+    G = L.batch_prod(imat(tracer.walls), imat(tracer.walls))
+    assert D.gram == [[int(G[i, j]) for j in range(10)] for i in range(10)]
+
+
+def test_task_walls():
+    """The known walls sent with an edge only predict its end: the same chamber for any bound on their number."""
+    from lattice.vinberg.trace import _Predictors
+    P = _Predictors(3)
+    for S in (0b00111, 0b01110, 0b11001):
+        P.add_vertex(S)
+    walls = ["a", "b", "c", "d", "e"]
+    assert _Predictors(None).select(walls, 0b00111, 0b00110) == walls
+    assert _Predictors(5).select(walls, 0b00111, 0b00110) == walls
+    # The walls of the vertex first, then the walls sharing a vertex with both walls of the edge, up to the bound
+    assert P.adjacent == [0b11111, 0b01111, 0b01111, 0b11111, 0b11001]
+    assert P.select(walls, 0b00111, 0b00110) == ["a", "b", "c"]
+    P.limit = 4
+    assert P.select(walls, 0b00111, 0b00110) == ["a", "b", "c", "d"]
+    assert P.select(walls, 0b00111, 0) == ["a", "b", "c"]
+    for L, base in [(I_lat(1, 9), [1] + [0] * 9), (U_lat() + A_lat(2)(-1) + A_lat(2)(-1) + A_lat(2)(-1), None),
+                    (Lattice(4, [[7, 0, 0, 0], [0, -1, 0, 0], [0, 0, -1, 0], [0, 0, 0, -1]]), None),
+                    (U_lat(2) + A_lat(2)(-1), [2, 3, 1, 0])]:
+        ref = trace_chamber(L, base=base, task_walls=None)
+        for task_walls, cpp in [(0, True), (3, True), (3, False), (256, True)]:
+            res = trace_chamber(L, base=base, task_walls=task_walls, cpp=cpp)
+            assert keys(res["walls"]) == keys(ref["walls"])
+            assert [res[k] for k in ("vertices", "cusps", "edges")] == [ref[k] for k in ("vertices", "cusps", "edges")]
+
+
+def test_search_budget(monkeypatch):
+    """A root search over its budget: SearchBudgetExceeded from the descent, a partial result from an edge."""
+    from lattice import enumeration
+    from lattice.vinberg import trace
+    L = U_lat() + E_lat(8)(-1)
+    old = enumeration.root_search_budget()
+    try:
+        enumeration.set_root_search_budget(100)   # the root system E_8 at the base point has 240 roots
+        for kwargs in ({}, {"cpp": False}, {"threads": 2}):
+            with pytest.raises(enumeration.SearchBudgetExceeded):
+                trace_chamber(L, base=[1, 1] + [0] * 8, **kwargs)
+    finally:
+        enumeration.set_root_search_budget(old)
+    assert trace_chamber(L, base=[1, 1] + [0] * 8)["complete"] is True
+    calls = []
+    task_edge = trace._task_edge
+
+    def limited(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 4:
+            raise enumeration.SearchBudgetExceeded("more than 100 vectors in a search")
+        return task_edge(*args, **kwargs)
+
+    monkeypatch.setattr(trace, "_task_edge", limited)
+    res = trace_chamber(L, base=[1, 1] + [0] * 8)
+    assert res["complete"] is False and res["stopped"] == "search_budget" and res["traced"] == 3
 
 
 def test_progress(capsys):

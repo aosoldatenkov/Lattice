@@ -38,7 +38,7 @@ import flint as fl
 from lattice._matrix import imat
 from lattice.lattice import Lattice
 from lattice.vinberg.coxeter import WallDiagram
-from lattice.vinberg.trace import (ChamberTracer, InfiniteGeodesic, cusp_edges, roots_by_height, trace_ray, _river,
+from lattice.vinberg.trace import (ChamberTracer, InfiniteGeodesic, cusp_edges, point_roots, trace_ray, _river,
                                    _simple_roots, _dual_in_span, _bits, _key, _task_edge, _task_cusp)
 
 try:
@@ -380,7 +380,8 @@ def search_nonreflective(L: Lattice, base=None, chamber=None, threads: int = 1, 
                          n_elements: int = 1, **kwargs) -> dict:
     """Traces the chamber of L and looks for a symmetry of infinite order of it at the same time (every
     check_interval seconds). Returns {"reflective": True (the traversal ended: the chamber is certified), False (a
-    certificate was found) or None (max_vertices exceeded first), "certificate", "result" (of the tracer),
+    certificate was found) or None (max_vertices exceeded first, or a limit of the tracer given in kwargs, e.g.
+    max_seconds or max_walls: see "stopped" in the result of the tracer), "certificate", "result" (of the tracer),
     "tracer", "search", "analysis"}; with certificate, a path, the certificate is also saved there (JSON). With
     n_elements > 1, the search goes on until that many symmetries of infinite order are found, for the analysis of
     Sym(C) (analyze_symmetries: parabolic, virtually cyclic or non-elementary; heights of the fixed cusp; lattice
@@ -424,7 +425,7 @@ def _local_walls_ok(L: Lattice, v, walls) -> bool:
     if any(L.product(v, s) != 0 or not L.is_root(s) for s in S):
         return False
     y = _dual_in_span(L, S)
-    simple = _simple_roots(L, roots_by_height(L, v, 0), y)
+    simple = _simple_roots(L, point_roots(L, v), y)
     return {_key(s) for s in simple} == {_key(s) for s in S}
 
 

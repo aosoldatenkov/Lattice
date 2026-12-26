@@ -8,7 +8,7 @@ from lattice.lattice import Lattice
 from lattice.catalogue import A_lat, E_lat, U_lat, I_lat
 from lattice.vinberg.edges import edge_crossing_roots
 from lattice.vinberg.trace import trace_chamber, trace_ray, _next_walls, finite_vertex_edges, cusp_edges
-from test_edges import LATTICES
+from test_edges import LATTICES, DIV_LATTICES, random_segments
 
 edge_cpp = pytest.importorskip("lattice.edge_cpp")
 
@@ -38,6 +38,21 @@ def test_crossing_roots_random_segments(index):
         for include_end in ((False, True) if q > 0 else (False,)):
             assert cpp_roots(L, a, b, include_end) == as_set(edge_crossing_roots(L, a, b, include_end, use_cpp=False))
         tested += 1
+
+
+@pytest.mark.parametrize("index", range(len(DIV_LATTICES)))
+def test_crossing_roots_by_divisor(index):
+    """In C++, the search divisor by divisor, the search of all the vectors with -(r, r) <= 2 exp(L)
+    (by_divisor=False) and the Python implementation agree."""
+    L = DIV_LATTICES[index]
+    A = L.A.tolist()
+    for a, b in random_segments(L, index, 20 if L.rank <= 4 else 6):
+        av, bv = [int(x) for x in a], [int(x) for x in b]
+        for include_end in ((False, True) if L.square(b) > 0 else (False,)):
+            plain = {(tuple(r), None if B == 0 else Fraction(A_, -B))
+                     for r, A_, B in edge_cpp.crossing_roots(A, L.exp, av, bv, include_end, by_divisor=False)}
+            assert cpp_roots(L, a, b, include_end) == plain
+            assert plain == as_set(edge_crossing_roots(L, a, b, include_end, use_cpp=False))
 
 
 @pytest.mark.parametrize("n", [5, 9])
@@ -171,9 +186,9 @@ def test_cusp_walls(L, base, monkeypatch):
     calls = []
     original = trace._task_cusp
 
-    def record(L, *args, cpp=True):
+    def record(L, *args, **kwargs):   # the tracer asks for the components of the diagram (drops=False)
         calls.append(args)
-        return original(L, *args, cpp=cpp)
+        return original(L, *args, **kwargs)
 
     monkeypatch.setattr(trace, "_task_cusp", record)
     trace_chamber(L, base=base)

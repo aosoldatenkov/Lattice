@@ -32,7 +32,9 @@ import flint as fl
 from lattice._matrix import IMat, imat
 from lattice.lattice import Lattice
 from lattice.vinberg.coxeter import WallDiagram, ChamberSymmetry
-from lattice.vinberg.trace import ChamberTracer, cusp_edges, load_walls, _key, _run_task, _init_worker, _InlineExecutor
+from lattice.enumeration import SearchBudgetExceeded, root_search_budget
+from lattice.vinberg.trace import (ChamberTracer, cusp_edges, load_walls, _key, _run_task, _init_worker,
+                                   _InlineExecutor, _Predictors)
 
 
 class GroupAction:
@@ -248,6 +250,16 @@ class _NewWall(Exception):
         self.wall = wall
 
 
+class LimitReached(RuntimeError):
+    """A limit of OrbitTracer was reached before the chamber was certified. reason: "max_walls", "max_restarts" or
+    "max_representatives"; walls: the walls known at that point (tuples), with which the run can be repeated."""
+
+    def __init__(self, reason: str, message: str, walls):
+        super().__init__(message)
+        self.reason = reason
+        self.walls = [tuple(int(x) for x in w) for w in walls]
+
+
 class OrbitTracer:
     """Traces and certifies the chamber of L up to the symmetries of the known walls (see the module docstring).
         walls: the known walls (e.g. those of a partial run); symmetry: their ChamberSymmetry (computed if None);
@@ -255,13 +267,19 @@ class OrbitTracer:
             million elements times walls), "nauty" (canonical labeling of the Coxeter diagram with the walls of the
             vertex marked, for large groups; needs all the symmetries of the diagram to be integral), or "auto";
         base, chamber, seed: as for ChamberTracer, the start of the traversal (the start vertex must lie in the
-            chamber of the known walls: pass those of the run which found them); threads, cpp, max_steps: as there.
+            chamber of the known walls: pass those of the run which found them); threads, cpp, max_steps,
+            task_walls: as there;
+        max_walls, max_restarts, max_representatives: run() raises LimitReached when a new wall would make more
+            than max_walls known walls, after max_restarts restarts (each new wall restarts the traversal, with
+            the symmetries of the walls computed again: for a lattice which is not reflective this never ends),
+            or with more than max_representatives orbits of vertices.
     After run(), representatives lists the representative vertices: {"vector", "walls" (sorted indices in walls),
     "ideal", "degree" (number of edges), "orbit" (size of the H-orbit)}."""
 
     def __init__(self, L: Lattice, walls: Sequence, symmetry: ChamberSymmetry = None, base=None, chamber=None,
                  seed: int = 0, threads: int = 1, cpp: bool = True, max_steps: int = None,
-                 max_representatives: int = None, method: str = "auto", representatives: Sequence[dict] = None):
+                 max_representatives: int = None, method: str = "auto", representatives: Sequence[dict] = None,
+                 max_walls: int = None, max_restarts: int = None, task_walls: int = 256):
         self.L = L
         # With representatives (from a certificate, see verify_certificate): no new representative is accepted, every
         # end must lie in the orbit of one of them, and each of them must be reached
@@ -272,6 +290,7 @@ class OrbitTracer:
         self.cpp = cpp
         self.max_steps = max_steps
         self.max_representatives = max_representatives
+        self.max_walls, self.max_restarts, self.task_walls = max_walls, max_restarts, task_walls
         if method not in ("auto", "enumerate", "nauty"):
             raise ValueError("method should be 'auto', 'enumerate' or 'nauty'")
         self.method = method
@@ -326,6 +345,12 @@ class OrbitTracer:
             except _NewWall as e:
                 if self._fixed is not None:
                     raise RuntimeError(f"A wall {e.wall} outside the walls of the certificate") from None
+                if self.max_walls is not None and len(self.walls) + 1 > self.max_walls:
+                    raise LimitReached("max_walls", f"More than {self.max_walls} walls",
+                                       self.wall_keys + [e.wall]) from None
+                if self.max_restarts is not None and self.restarts >= self.max_restarts:
+                    raise LimitReached("max_restarts", f"More than {self.max_restarts} restarts with a new wall",
+                                       self.wall_keys + [e.wall]) from None
                 self.restarts += 1
                 if progress:
                     print(f"[{time.perf_counter() - t0:.0f} s] a new wall {e.wall}: {len(self.walls) + 1} walls, "
@@ -344,11 +369,13 @@ class OrbitTracer:
         L, O = self.L, self.orbits
         last = time.perf_counter()
         gram = [[int(x) for x in row] for row in L.A.tolist()]
+        budget = root_search_budget()
         if self.threads > 1:
             executor = ProcessPoolExecutor(max_workers=self.threads, initializer=_init_worker,
-                                           initargs=(gram, self.max_steps, self.cpp))
+                                           initargs=(gram, self.max_steps, self.cpp, budget))
         else:
-            executor = _InlineExecutor(gram, self.max_steps, self.cpp)
+            executor = _InlineExecutor(gram, self.max_steps, self.cpp, budget)
+        predictors = _Predictors(self.task_walls)
         reps: List[dict] = []
         rep_of: Dict[object, int] = {}           # key of an orbit -> representative
         rep_token: List[object] = []             # for each representative, its token (see the orbits classes)
@@ -383,6 +410,7 @@ class OrbitTracer:
             rep["edges"] = edges_of(S, ideal, rep["drops"])
             rep["degree"] = len(rep["edges"])
             reps.append(rep)
+            predictors.add_vertex(sum(1 << i for i in S))
             rep_of[key] = rid
             rep_token.append(token)
             queue.extend((rid, j) for j in range(rep["degree"]))
@@ -404,7 +432,8 @@ class OrbitTracer:
                 raise RuntimeError(f"The vertex {tuple(int(x) for x in vector)} is not in the orbit of a representative "
                                    f"of the certificate")
             if self.max_representatives is not None and len(reps) >= self.max_representatives:
-                raise RuntimeError(f"More than {self.max_representatives} orbits of vertices")
+                raise LimitReached("max_representatives", f"More than {self.max_representatives} orbits of "
+                                   f"vertices", self.wall_keys)
             register(vector, S, ideal, drops, key, token)
             reached.append(True)
 
@@ -445,7 +474,8 @@ class OrbitTracer:
                     rep = reps[rid]
                     E, D = rep["edges"][j]
                     args = (rep["vector"], [self.wall_keys[i] for i in E], [self.wall_keys[i] for i in D],
-                            list(self.wall_keys))
+                            predictors.select(self.wall_keys, sum(1 << i for i in rep["walls"]),
+                                              sum(1 << i for i in E)))
                     submit("edge", args, (rid, E))
                 if not pending:
                     break
@@ -454,6 +484,8 @@ class OrbitTracer:
                     kind, data, args = pending.pop(future)
                     try:
                         result = future.result()
+                    except SearchBudgetExceeded:
+                        raise
                     except Exception as e:
                         failed(kind, args, e)
                     if kind == "edge":

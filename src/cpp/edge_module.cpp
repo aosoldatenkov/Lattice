@@ -1,7 +1,9 @@
 // edge_cpp: the per-edge core of edge tracing (lattice/vinberg/trace.py, edges.py) in C++.
 //
 // crossing_roots(A, exp, a, b, include_end): the roots whose mirrors cross the open segment (a, b), as in
-//     lattice.vinberg.edges.edge_crossing_roots (see docs/EdgeTracing.md, section 4).
+//     lattice.vinberg.edges.edge_crossing_roots (see docs/EdgeTracing.md, section 4). The search runs for each
+//     divisor k of exp in L_k = {x : (x, L) in k Z}, which contains the roots r with (r, L) = k Z
+//     (segment_roots).
 // trace_edge(A, exp, a, u, walls, edge_walls): follows an edge from a in the direction u to its end, as
 //     trace_ray + _next_walls in lattice.vinberg.trace (cases 1 and 2 of section 3); an irrational ideal end
 //     (case 3, the walk along Conway's river) is left to Python.
@@ -22,6 +24,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include "fp_search.hpp"
+#include "search_budget.hpp"
 
 namespace py = pybind11;
 
@@ -136,6 +139,20 @@ struct Form {
         for (int j = 0; j < n; ++j)
             if (mul(2, ra[j]) % nr != 0) return false;
         return true;
+    }
+
+    // A root r with (r, L) = dv Z (then -(r, r) is dv or 2 dv); any root if dv = 0
+    bool is_root(const Vec& r, i128 dv) const {
+        if (dv == 0) return is_root(r);
+        i128 g = 0;
+        for (i64 x : r) g = gcd128(g, x);
+        if (g != 1) return false;
+        std::vector<i128> ra = xA(r);
+        i128 nr = -prod(ra, r);
+        if (nr != dv && nr != mul(2, dv)) return false;
+        i128 d = 0;
+        for (int j = 0; j < n; ++j) d = gcd128(d, ra[j]);
+        return d == dv;
     }
 };
 
@@ -283,14 +300,83 @@ static MatI lll_negative(const Form& F, MatI B) {
 // An LLL-reduced basis of L cap <a, u>^perp, for a plane <a, u> of signature (1, 1) with a in the closed future
 // light cone: the kernel of (., t) on Z^n for a timelike t in the plane (a, or a + u if a is isotropic; then u is
 // isotropic too, and (a + u)^2 = 2 (a, u) > 0), which is negative definite and is reduced at once (the extended
-// gcds make the entries grow), then the kernel of (., u) on it, reduced again
-static MatI plane_complement(const Form& F, const Vec& a, const Vec& u) {
-    MatI E(F.n, Vec(F.n, 0));
-    for (int i = 0; i < F.n; ++i) E[i][i] = 1;
+// gcds make the entries grow), then the kernel of (., u) on it, reduced again.
+// The same in the sublattice spanned by the rows of gens (of finite index in L)
+static MatI plane_complement(const Form& F, const Vec& a, const Vec& u, const MatI& gens) {
     Vec t = a;
     if (F.prod(a, a) == 0) t = to64v(comb(1, a, 1, u));
-    MatI K = lll_negative(F, kernel(F, E, t));
+    MatI K = lll_negative(F, kernel(F, gens, t));
     return lll_negative(F, kernel(F, K, u));
+}
+
+static MatI identity(int n) {
+    MatI E(n, Vec(n, 0));
+    for (int i = 0; i < n; ++i) E[i][i] = 1;
+    return E;
+}
+
+// The positive divisors of n > 0, in increasing order
+static std::vector<i64> divisors(i64 n) {
+    std::vector<i64> small, large;
+    for (i64 d = 1; d * d <= n; ++d) {
+        if (n % d != 0) continue;
+        small.push_back(d);
+        if (d != n / d) large.push_back(n / d);
+    }
+    small.insert(small.end(), large.rbegin(), large.rend());
+    return small;
+}
+
+// A basis of L_k = {x in L : (x, L) in k Z} = L cap k L^vee: the congruences (x, e_j) = 0 mod k are imposed one
+// by one (as in kernel_mod, with the values reduced modulo k), and the basis is reduced after each of them for
+// the euclidean form of the coordinates (L_k contains k Z^n, so its reduced bases have small entries)
+static MatI div_basis(const Form& F, i64 k) {
+    int n = F.n;
+    MatI rows = identity(n);
+    if (k == 1) return rows;
+    MatI minus(n, Vec(n, 0));
+    for (int i = 0; i < n; ++i) minus[i][i] = -1;
+    Form Eu;
+    Eu.n = n;
+    Eu.A = minus;
+    Eu.exp = 1;
+    for (int j = 0; j < n; ++j) {
+        std::vector<i128> g(n);
+        for (int i = 0; i < n; ++i) {
+            i128 v = 0;
+            for (int c = 0; c < n; ++c) v = add(v, mul(rows[i][c], F.A[c][j]));
+            g[i] = ((v % k) + k) % k;
+        }
+        i128 g0 = reduce_values(rows, g);
+        if (g0 != 0) {
+            i128 f = k / gcd128(g0, k);
+            if (f != 1) rows[0] = to64v(comb(f, rows[0], 0, rows[0]));
+        }
+        rows = lll_negative(Eu, rows);
+    }
+    return rows;
+}
+
+// The bases of the L_k, k | exp(L), of the lattice used last (they only depend on the lattice; the calls come
+// one at a time, with the GIL held)
+struct DivBases {
+    MatI A;
+    i64 exp = 0;
+    std::vector<i64> ks;
+    std::vector<MatI> gens;
+};
+
+static const DivBases& div_bases(const Form& F) {
+    static DivBases cache;
+    if (cache.exp != F.exp || cache.A != F.A) {
+        DivBases fresh;
+        fresh.A = F.A;
+        fresh.exp = F.exp;
+        fresh.ks = divisors(F.exp);
+        for (i64 k : fresh.ks) fresh.gens.push_back(div_basis(F, k));
+        cache = std::move(fresh);
+    }
+    return cache;
 }
 
 // --- the roots crossing a segment ---
@@ -300,6 +386,10 @@ struct Root {
     i128 A, B;  // (r, a), (r, b)
 };
 
+// The search in the sublattice S of L spanned by the rows of gens, for the vectors r of S with
+// nmin <= -(r, r) <= nmax which are roots of L with (r, L) = dv Z (any roots if dv = 0): Lambda is the image of S,
+// the lifts are taken in S, and Nb is a reduced basis of S cap N. For S = L_dv, nmin = dv and nmax = 2 dv these
+// are the roots with (r, L) = dv Z; for S = L, nmin = 0, nmax = 2 exp and dv = 0, all the roots at once
 struct Segment {
     const Form& F;
     Vec a, b;
@@ -307,20 +397,22 @@ struct Segment {
     i128 b1, a1, a2;
     Vec g1, g2;
     MatI Nb;
+    i128 nmin, nmax, dv;
     Eigen::MatrixXd Q;
     Eigen::LLT<Eigen::MatrixXd> llt;
     int k;
 
-    Segment(const Form& F_in, const Vec& a_in, const Vec& b_in, const MatI& Nb_in)
-        : F(F_in), a(a_in), b(b_in), Nb(Nb_in) {
+    Segment(const Form& F_in, const Vec& a_in, const Vec& b_in, const MatI& Nb_in, const MatI& gens,
+            i128 nmin_in, i128 nmax_in, i128 dv_in)
+        : F(F_in), a(a_in), b(b_in), Nb(Nb_in), nmin(nmin_in), nmax(nmax_in), dv(dv_in) {
         p = F.prod(a, a);
         q = F.prod(b, b);
         c = F.prod(a, b);
         if (p < 0 || q < 0 || c <= 0) throw std::invalid_argument("a and b must lie in the closed future light cone");
         D = add(mul(c, c), -mul(p, q));
         if (D <= 0) throw std::invalid_argument("a and b must not be proportional");
-        bound = mul(mul(2, F.exp), D);
-        lambda_basis();
+        bound = mul(nmax, D);
+        lambda_basis(gens);
         k = Nb.size();
         if (k != F.n - 2) throw std::runtime_error("The complement of the segment does not have rank n - 2");
         if (k > 0) {
@@ -334,8 +426,9 @@ struct Segment {
         }
     }
 
-    // Lambda = {((y, b), (y, a))}: the basis s (b1, a1) + t (0, a2) with lifts g1, g2 (2-dimensional HNF)
-    void lambda_basis() {
+    // Lambda = {((y, b), (y, a)) : y in S}: the basis s (b1, a1) + t (0, a2) with lifts g1, g2 in S
+    // (2-dimensional HNF)
+    void lambda_basis(const MatI& gens) {
         std::vector<i128> ab = F.xA(b), aa = F.xA(a);
         bool has1 = false, has2 = false;
         i128 B1 = 0, A1 = 0, A2 = 0;
@@ -352,10 +445,8 @@ struct Segment {
             }
             if (A2 < 0) { A2 = -A2; for (auto& x : L2) x = -x; }
         };
-        for (int i = 0; i < F.n; ++i) {
-            Vec e(F.n, 0);
-            e[i] = 1;
-            i128 beta = ab[i], alpha = aa[i];
+        for (const Vec& e : gens) {
+            i128 beta = F.prod(ab, e), alpha = F.prod(aa, e);
             if (beta == 0) { add2(alpha, e); continue; }
             if (!has1) { B1 = beta; A1 = alpha; L1 = e; has1 = true; continue; }
             i128 d, s, t;
@@ -377,10 +468,10 @@ struct Segment {
         b1 = B1; a1 = A1; a2 = A2; g1 = L1; g2 = L2;
     }
 
-    // The roots y + z, z in L cap N, with (y + z, y + z) >= -2 exp; x2 = (x, x) for the crossing point
+    // The roots y + z, z in S cap N, with nmin <= -(y + z, y + z) <= nmax; x2 = (x, x) for the crossing point
     void promote(const Vec& y_in, i128 x2, i128 Aval, i128 Bval, std::vector<Root>& out) const {
         if (k == 0) {
-            if (F.is_root(y_in)) out.push_back({y_in, Aval, Bval});
+            if (F.is_root(y_in, dv)) out.push_back({y_in, Aval, Bval});
             return;
         }
         // The coordinates of the projection of y to N: GN coords = (y, Nb) with GN = -Q; shift y by the nearest
@@ -412,25 +503,25 @@ struct Segment {
             if (!moved) break;
             if (round == 10) throw std::overflow_error("edge_cpp: the center of a search does not converge");
         }
-        // -(y_N + z)^2 = (r_Pi, r_Pi) - (r, r) <= 2 exp + (r_Pi, r_Pi), with (r_Pi, r_Pi) = -x2 / D; margin 0.5
-        long double ub = (long double)(2 * F.exp) - (long double)x2 / (long double)D + 0.5L;
+        // -(y_N + z)^2 = (r_Pi, r_Pi) - (r, r) lies between nmin + (r_Pi, r_Pi) and nmax + (r_Pi, r_Pi), with
+        // (r_Pi, r_Pi) = -x2 / D; margin 0.5
+        long double ub = (long double)nmax - (long double)x2 / (long double)D + 0.5L;
         if (ub < 0) return;
-        FPSearch fps(Q, center, -0.5, (double)ub);
-        for (const auto& kv : fps.search_all()) {
+        long double lb = std::max((long double)nmin - (long double)x2 / (long double)D, 0.0L) - 0.5L;
+        FPSearch fps(Q, center, (double)lb, (double)ub);
+        for (const auto& kv : fps.search_all(root_search_budget())) {
             std::vector<i128> r(y.begin(), y.end());
             for (int i = 0; i < k; ++i) {
                 if (kv[i] == 0) continue;
                 for (int c2 = 0; c2 < F.n; ++c2) r[c2] = add(r[c2], mul(kv[i], Nb[i][c2]));
             }
             Vec r64 = to64v(r);
-            if (F.is_root(r64)) out.push_back({r64, Aval, Bval});
+            if (F.is_root(r64, dv)) out.push_back({r64, Aval, Bval});
         }
     }
 
-    // All the roots crossing the open segment (with A > 0 > B); with include_end and no crossing, the roots
-    // through b with the smallest A > 0 (B = 0)
-    std::vector<Root> roots(bool include_end) const {
-        std::vector<Root> out;
+    // The roots crossing the open segment (with A > 0 > B)
+    void crossing(std::vector<Root>& out) const {
         for (i128 s = -1;; --s) {
             i128 Bv = mul(s, b1), absB = -Bv;
             // Even A = 1 violates the bound from here on
@@ -448,19 +539,72 @@ struct Segment {
                 promote(y, x2, Av, Bv, out);
             }
         }
-        if (include_end && out.empty()) {
-            if (q <= 0) throw std::invalid_argument("include_end requires a finite end");
-            i128 A_max = isqrt128(bound / q);
-            for (i128 t = 1; mul(t, a2) <= A_max; ++t) {
-                i128 Av = mul(t, a2);
-                Vec y = to64v(comb(t, g2, 0, g2));
-                promote(y, mul(mul(Av, Av), q), Av, 0, out);
-                if (!out.empty()) break;
-            }
-        }
-        return out;
+    }
+
+    // The roots through b (B = 0) have A = t a2 with 1 <= t <= t_end_max()
+    i128 t_end_max() const {
+        if (q <= 0) return 0;
+        return isqrt128(bound / q) / a2;
+    }
+
+    void end_at(i128 t, std::vector<Root>& out) const {
+        i128 Av = mul(t, a2);
+        Vec y = to64v(comb(t, g2, 0, g2));
+        promote(y, mul(mul(Av, Av), q), Av, 0, out);
     }
 };
+
+// The searches for the segments of a line through a in the direction u, divisor by divisor: for each k | exp(L),
+// the basis of L_k and a reduced basis of L_k cap N (they only depend on the plane of the line)
+struct PlaneBases {
+    std::vector<i64> ks;
+    std::vector<const MatI*> gens;
+    std::vector<MatI> Nb;
+
+    PlaneBases(const Form& F, const Vec& a, const Vec& u) {
+        const DivBases& db = div_bases(F);
+        ks = db.ks;
+        for (size_t i = 0; i < ks.size(); ++i) {
+            gens.push_back(&db.gens[i]);
+            Nb.push_back(plane_complement(F, a, u, db.gens[i]));
+        }
+    }
+};
+
+// All the roots crossing the open segment (a, b) (with A > 0 > B); with include_end and no crossing, the roots
+// through b with the smallest A > 0 (B = 0). A root r with (r, L) = k Z lies in L_k and has -(r, r) = k or 2k,
+// so for each k | exp(L) the search runs in L_k with these bounds. The roots through b are scanned by increasing
+// A for all the k together: for a given k there may be none
+static std::vector<Root> segment_roots(const Form& F, const PlaneBases& P, const Vec& a, const Vec& b, bool include_end) {
+    std::vector<Segment> searches;
+    searches.reserve(P.ks.size());
+    for (size_t i = 0; i < P.ks.size(); ++i)
+        searches.emplace_back(F, a, b, P.Nb[i], *P.gens[i], (i128)P.ks[i], mul(2, P.ks[i]), (i128)P.ks[i]);
+    std::vector<Root> out;
+    for (const auto& S : searches) S.crossing(out);
+    if (include_end && out.empty()) {
+        if (searches[0].q <= 0) throw std::invalid_argument("include_end requires a finite end");
+        size_t m = searches.size();
+        std::vector<i128> next(m, 1), last(m);
+        for (size_t i = 0; i < m; ++i) last[i] = searches[i].t_end_max();
+        while (out.empty()) {
+            bool any = false;
+            i128 A = 0;
+            for (size_t i = 0; i < m; ++i) {
+                if (next[i] > last[i]) continue;
+                i128 Ai = mul(next[i], searches[i].a2);
+                if (!any || Ai < A) { A = Ai; any = true; }
+            }
+            if (!any) break;
+            for (size_t i = 0; i < m; ++i) {
+                if (next[i] > last[i] || mul(next[i], searches[i].a2) != A) continue;
+                searches[i].end_at(next[i], out);
+                ++next[i];
+            }
+        }
+    }
+    return out;
+}
 
 // t = A / |B| for a crossing root (A > 0 > B): compare t1 < t2 by cross-multiplication
 static bool before(const Root& x, const Root& y) {
@@ -732,7 +876,7 @@ static std::vector<Vec> cusp_candidates(const Form& F, const Vec& v, const Vec& 
         for (int i = 0; i < m; ++i)
             for (int j = 0; j < m; ++j) Q(i, j) = -(double)FM.prod(Bk[i], Bk[j]);
         FPSearch fps(Q, Eigen::VectorXd::Zero(m), (double)d - 0.5, (double)d + 0.5);
-        for (const auto& kv : fps.search_all()) {
+        for (const auto& kv : fps.search_all(root_search_budget())) {
             std::vector<i128> x(m, 0);
             for (int i = 0; i < m; ++i) {
                 if (kv[i] == 0) continue;
@@ -865,15 +1009,30 @@ static py::list roots_to_list(const std::vector<Root>& roots) {
 
 PYBIND11_MODULE(edge_cpp, m) {
     m.doc() = "The per-edge core of edge tracing (see docs/EdgeTracing.md): crossing_roots and trace_edge.";
+    bind_search_budget(m);
 
-    m.def("crossing_roots", [](const MatI& A, i64 exp, const Vec& a, const Vec& b, bool include_end) {
+    m.def("crossing_roots", [](const MatI& A, i64 exp, const Vec& a, const Vec& b, bool include_end, bool by_divisor) {
         Form F = make_form(A, exp);
-        MatI Nb = plane_complement(F, a, b);
-        Segment S(F, a, b, Nb);
-        return roots_to_list(S.roots(include_end));
+        if (!by_divisor) {
+            // All the vectors with -(r, r) <= 2 exp at once, then the root test (the reference for the tests)
+            MatI E = identity(F.n);
+            Segment S(F, a, b, plane_complement(F, a, b, E), E, 0, mul(2, F.exp), 0);
+            std::vector<Root> out;
+            S.crossing(out);
+            if (include_end && out.empty()) {
+                if (S.q <= 0) throw std::invalid_argument("include_end requires a finite end");
+                for (i128 t = 1, last = S.t_end_max(); t <= last && out.empty(); ++t) S.end_at(t, out);
+            }
+            return roots_to_list(out);
+        }
+        PlaneBases P(F, a, b);
+        return roots_to_list(segment_roots(F, P, a, b, include_end));
     }, py::arg("A"), py::arg("exp"), py::arg("a"), py::arg("b"), py::arg("include_end") = false,
+       py::arg("by_divisor") = true,
        "The roots r with (r, a) > 0 > (r, b) (and, with include_end and no such root, those through b with the "
-       "smallest (r, a) > 0), as triples (root, (r, a), (r, b)). Raises OverflowError beyond 64/128 bits.");
+       "smallest (r, a) > 0), as triples (root, (r, a), (r, b)). The search runs divisor by divisor of exp (see "
+       "segment_roots); by_divisor=False lists all the vectors with -(r, r) <= 2 exp instead. Raises OverflowError "
+       "beyond 64/128 bits.");
 
     m.def("vertex_directions", [](const MatI& A, const Vec& v, const MatI& S) {
         Form F = make_form(A, 1);
@@ -901,7 +1060,7 @@ PYBIND11_MODULE(edge_cpp, m) {
     m.def("trace_edge", [](const MatI& A, i64 exp, const Vec& a, const Vec& u, const MatI& walls, const MatI& edge_walls) -> py::tuple {
         Form F = make_form(A, exp);
         i128 p = F.prod(a, a), c = F.prod(a, u), q = F.prod(u, u);
-        MatI Nb = plane_complement(F, a, u);
+        PlaneBases P(F, a, u);
         // 1. The end predicted by the known walls not through a: (w, a) + t (w, u) = 0, t > 0
         bool has = false;
         i128 num = 0, den = 1;
@@ -916,8 +1075,7 @@ PYBIND11_MODULE(edge_cpp, m) {
         if (has) {
             Vec bvec = primitive(comb(den, a, num, u));
             if (F.prod(bvec, bvec) > 0) {
-                Segment S(F, a, bvec, Nb);
-                std::vector<Root> found = S.roots(true);
+                std::vector<Root> found = segment_roots(F, P, a, bvec, true);
                 bool crossing = false;
                 for (const auto& r : found) if (r.B < 0) crossing = true;
                 if (crossing) {
@@ -937,8 +1095,7 @@ PYBIND11_MODULE(edge_cpp, m) {
             if (mul(s, s) != disc) return py::make_tuple(2, py::none(), py::none());  // irrational: Python's river walk
             z = primitive(comb(-q, a, add(c, s), u));
         }
-        Segment S(F, a, z, Nb);
-        std::vector<Root> found = S.roots(false);
+        std::vector<Root> found = segment_roots(F, P, a, z, false);
         if (!found.empty()) {
             auto [end, at] = first_crossing(F, a, z, found);
             return py::make_tuple(0, end, next_wall(F, edge_walls, a, at));

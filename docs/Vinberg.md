@@ -57,7 +57,7 @@ $e_0, e_1, \ldots, e_{n-1}$ of $L$ with
 
 This is `Vinberg.reduced_basis`. It is a basis of $L$: for $x \in L$, $(x, p) = k\, \mathrm{div}(p)$ for
 some $k \in \mathbb{Z}$, and $x - k e_0 \in p^\perp$. The reduction does not change the heights of the
-roots, but it keeps the coordinates (and the bounds of §3.5) small. In all cases $(e_0, p) > 0$ is
+roots, but it keeps the coordinates (and the bounds of §3.6) small. In all cases $(e_0, p) > 0$ is
 required (and checked, also by `VSearchCpp`): the roots of positive height must have positive
 products with $p$, see §5.
 
@@ -101,6 +101,9 @@ $$(x + b)^T Q (x + b) = s h^2 - (v, v).$$
 For a root of height $h$, $-2 \exp(L) \leq (v, v) \leq -1$, so the vectors to enumerate are the
 integer points $x$ of the ellipsoidal shell
 $$s h^2 + 1 \leq (x + b)^T Q (x + b) \leq s h^2 + 2 \exp(L).$$
+This is the window of the plain search. By default the search is split by the divisors of
+$\exp(L)$ into much thinner shells in sublattices of $L$ (§3.4); the formulas of this section
+apply to each of them.
 The distance to the wall is $\sinh^2 d(p, H_v) = s h^2 / |(v, v)|$, so roots are ordered by the
 key $h^2 / |(v, v)|$ (class `Rational` in C++, compared exactly by cross-multiplication). The
 Python side uses the equivalent key $(v, p)^2 / |(v, v)|$ in the coordinates of $L$.
@@ -127,14 +130,15 @@ $\text{lbound} < (x + b)^T Q (x + b) \leq \text{ubound}$:
 
 ### 3.3 The search window and exactness
 
-`VSearchCpp::init_fps` searches height $h$ with
+In the plain search, `VSearchCpp::init_fps` searches height $h$ with
 $$\text{lbound} = s h^2 + 0.5, \qquad \text{ubound} = s h^2 + \text{bound}, \qquad
 \text{bound} = \lfloor c \exp(L) \rfloor + 0.5$$
 (`bound` is passed by `Vinberg._init_basis`). Here $c$ is the internal attribute
 `Vinberg.bound_factor`, set to $c = 2$ in the constructor. It is meant for testing only: to search a
 different window, set `V.bound_factor` and call `V._init_basis()` again, which restarts the search.
 A larger $c$ only adds non-roots, which are rejected; for $c < 2$ some roots may be missed, so
-`run(certify=True)` raises `ValueError`. The attainable values $s h^2 - (v, v)$ lie in
+`run(certify=True)` raises `ValueError`. Any $c \neq 2$ switches off the search by divisor (§3.4),
+whose windows do not depend on $c$. The attainable values $s h^2 - (v, v)$ lie in
 $s h^2 + \mathbb{Z}$, and the roots have values in $[s h^2 + 1, s h^2 + 2 \exp(L)]$, so both bounds
 keep a margin of $0.5$ from every attainable value: the result does not depend on rounding as
 long as the floating-point errors stay below $0.5$. The center $b$ and $s h^2$ are computed
@@ -143,7 +147,9 @@ exactly (GMP) and rounded once. Every candidate is then checked exactly in integ
 `only_roots = false`, the lower bound is $s h^2 - 0.5$, which admits all $(v, v) \leq 0$.)
 
 **Height 0 and the chamber choice.** The roots of height 0 are the roots in $p^\perp$; they form a
-finite root system $R_p$, searched once with bounds $(0.5, \text{bound}]$. When $R_p \neq \emptyset$,
+finite root system $R_p$, searched once with bounds $(0.5, \text{bound}]$ (in the search by divisor,
+as the height 0 of every stream, §3.4; this search lists all its vectors at once, and raises
+`SearchBudgetExceeded` beyond `enumeration.root_search_budget()` of them, $10^6$ by default). When $R_p \neq \emptyset$,
 $p$ lies on the mirrors of $R_p$, and the chamber $C$ is fixed by a chamber of $R_p$: `RootSysCpp`
 takes the positive roots with respect to the chamber vector (or a random vector, if the given one
 lies on a mirror), sorts them by the value of that linear functional, and extracts the simple roots
@@ -154,23 +160,76 @@ the order.) The simple roots are the walls of $C$ through $p$ (`base_walls` in P
 is $0$. Equivalently, $C$ is the chamber containing $p + \varepsilon c$ for the chamber vector $c$
 and small $\varepsilon > 0$.
 
-### 3.4 Running the search (`VSearchCpp::run`)
+### 3.4 The search by divisor (`divisor_sublattices`, `Stream`)
 
-Each of `num_threads` workers holds one height and its `FPSearch`; heights are assigned in
-increasing order, and a worker takes the next height when its search is exhausted. In chamber
-mode, a candidate $v$ is kept if it is a root and $(w, v) \geq 0$ for all simple roots $w$ at the
-base point (the others are rejected, which is justified by §5). `run(output_size, batch_size)`
-returns once `output_size` roots have been found or every worker exhausted its current height, so
-a height can be left half-searched and resumed by the next call. `searched_height()` returns the
-largest $H$ such that all the heights $1, \ldots, H$ have been searched completely.
+The window of §3.3 contains all the vectors with $1 \leq -(v, v) \leq 2 \exp(L)$, and almost none
+of them are roots. At a low height their number is about the number of vectors of norm at most
+$2 \exp(L)$ in the negative definite lattice $L \cap p^\perp$ of rank $n - 1$, which grows like
+$(2 \exp(L))^{(n-1)/2} / \sqrt{|\det|}$. For $U \oplus A_2 \oplus A_3 \oplus A_4$ (rank 11,
+exponent 60), the window of height 0 contains about $6 \cdot 10^9$ vectors, and 52 roots.
 
-### 3.5 Overflow safeguards
+**Roots by divisor.** Let $r$ be a root and $(r, L) = k \mathbb{Z}$, $k > 0$. Then $k$ divides
+$(r, r)$, and the reflection in $r$ preserves $L$ if and only if $(r, r)$ divides $2k$; so
+$-(r, r) = k$ or $2k$. Since $r$ is primitive, $r / k$ has order exactly $k$ in $L^\vee / L$, so
+$k$ divides $\exp(L)$. Hence every root lies in exactly one of the following sets: for a divisor
+$k$ of $\exp(L)$, the primitive vectors $r$ of
+$$L_k = \{x \in L : (x, L) \subset k \mathbb{Z}\} = L \cap k L^\vee$$
+with $-(r, r) \in \{k, 2k\}$ and $(r, L) = k \mathbb{Z}$ exactly. All the values $(x, x)$, $x \in L_k$,
+are multiples of $k$, so the vectors of $L_k$ with $k \leq -(x, x) \leq 2k$ have only these two
+norms, and there are few of them.
+
+**Streams.** With `by_divisor=True` (the default of `Vinberg`), the search runs one *stream* for
+each divisor $k$ of $\exp(L)$. `divisor_sublattices` computes a basis $t_0, \ldots, t_{n-1}$ of
+$L_k$ (the rows of $T_k$, in the coordinates of §2) such that $t_1, \ldots, t_{n-1}$ is an
+LLL-reduced basis of $L_k \cap p^\perp$, and $t_0$ has a positive height $m_k$ (the *step* of the
+stream) and a reduced projection to $p^\perp$. A stream is the search of §3.1–3.3 in this basis: the
+Gram matrix is $T_k M T_k^T$, a vector $j t_0 + \sum_{i \geq 1} x_i t_i$ of the height $j$ in the
+stream has the height $j m_k$ in $L$, and the window is
+$$s_k j^2 + k - 0.5 < (x + b)^T Q_k (x + b) \leq s_k j^2 + 2k + 0.5.$$
+A candidate $v$ is kept if it is primitive in $L$, $-(v, v) \in \{k, 2k\}$ and $\gcd(v M) = k$ (twice
+a root can pass the last two tests, so the primitivity is checked). Each root is found by exactly
+one stream, and the vectors are returned in the coordinates of §2. For $k = 1$, $T_1$ is the
+identity. `VSearchCpp` takes the list of the triples $(k, T_k, \text{coordinates of a multiple of } p)$
+as its last argument; with an empty list it runs the plain search (one stream, $L$ itself, with
+the window of §3.3). The plain search is kept for testing (`Vinberg(..., by_divisor=False)`) and
+for vector mode without `only_roots`.
+
+On the tables of Scharlau and Walhorn, the certified runs (§6) by divisor and plain return the
+same walls, in the numbers given in the paper; the total time was 3.4 s against 11.6 s for the 49
+lattices of rank 4, and 2.6 s against 52 s for the 42 lattices of rank 5 (2 threads). On Turkalj's
+table (rank 6), the search by divisor certified all the 80 lattices in 19.5 s, with the numbers of
+walls of the paper; the plain search reached No. 54 in 900 s, taking 840 s for the lattices that
+took 7.2 s by divisor (468 s against 4.5 s for No. 23, with 86 walls). The difference grows with
+the rank and the exponent: for the rank 11 lattice above, the plain search exceeded 45 GB of
+memory while listing the vectors of height 0.
+
+### 3.5 Running the search (`VSearchCpp::run`)
+
+Each of `num_threads` workers holds one height of one stream and its `FPSearch`. The heights of a
+stream are assigned in increasing order, and a worker takes a new height when its search is
+exhausted: the next height of the stream that is behind. In chamber mode, a root of the stream of
+$k$ at the height $j$ has the key $h^2 / |(v, v)| \geq (j m_k)^2 / (2k)$, and the worker takes the
+stream with the smallest such bound for its next height; so the roots are found approximately in
+the order of the distance to $p$, and the streams of the small divisors reach much smaller heights
+than those of the large ones. In vector mode, the stream with the smallest next height $j m_k$ in
+$L$ is taken. In chamber mode, a candidate $v$ is kept if it is a root and $(w, v) \geq 0$ for all
+simple roots $w$ at the base point (the others are rejected, which is justified by §5).
+`run(output_size, batch_size)` returns once `output_size` roots have been found or every worker
+exhausted its current height, so a height can be left half-searched and resumed by the next call.
+`searched_heights()` returns, for each stream, the pair $(k, H_k)$ ($k = 0$ for the plain stream),
+where $H_k$ is the largest height in $L$ such that all the vectors of the stream of the heights
+$0, \ldots, H_k$ have been listed; `searched_height()` is the smallest $H_k$, so all the roots of
+the heights $0, \ldots,$ `searched_height()` are known.
+
+### 3.6 Overflow safeguards
 
 The C++ integers are 64-bit `long`. Instead of checking every operation, `update_coord_bound`
 bounds, once per height and before its search, the coordinates of all the vectors found so far
-(using the bound of §3.2 on the ellipsoid), and from these, in `long double`: all products
+(using the bound of §3.2 on the ellipsoid, in the basis of the stream, and then $|T_k|$ for the
+coordinates of §2), and from these, in `long double`: all products
 $u A v^T$ of found vectors (root test, chamber test, `update_walls`, reflections) and the
-cross-multiplied keys $h^2 |(v, v)|$. The constructor also checks $(e_0, p)$, and the chamber
+cross-multiplied keys $h^2 |(v, v)|$. The constructor also checks $(e_0, p)$ and the Gram matrices
+$T_k M T_k^T$ of the streams, and the chamber
 vector is checked against the roots of height 0. If a bound exceeds $2^{62}$, the search raises
 `OverflowError`. Python integers beyond 64 bits are rejected by pybind11 (`TypeError`).
 
@@ -278,14 +337,21 @@ termination criterion).
 **Certified runs.** Since a root $r$ at height $h$ has $|(r, r)| \leq 2 \exp(L)$, its Python key
 satisfies $(r, p)^2 / |(r, r)| \geq h^2 (e_0, p)^2 / (2 \exp(L))$. So all the roots with key at most
 $K$ have height at most $\sqrt{2 \exp(L) K} / |(e_0, p)|$. `Vinberg.required_height()` computes this
-bound for the largest key $K$ among the active walls. With `Vinberg.run(..., certify=True)`, a
-finite volume is only accepted once `VSearchCpp.searched_height()` reaches the required height;
-then all the active walls are walls of $C$, the polyhedron is $C$, and `Vinberg.certified` is set.
+bound for the largest key $K$ among the active walls. In the search by divisor, the roots of the
+stream of $k$ have $|(r, r)| \leq 2k$, so this stream has to be complete only up to
+$\sqrt{2 k K} / |(e_0, p)|$ (`Vinberg.required_height(2 * k)`). `Vinberg.search_complete()` compares
+`VSearchCpp.searched_heights()` with these bounds (for the plain search, `searched_height()` with
+`required_height()`). With `Vinberg.run(..., certify=True)`, a finite volume is only accepted once
+the search is complete in this sense; then all the active walls are walls of $C$, the polyhedron
+is $C$, and `Vinberg.certified` is set.
 Without `certify`, the run stops at the first finite volume test that succeeds. This is enough to
 show that a lattice is reflective, but the walls found need not be exactly the walls of $C$. For
 example, for $\langle 3 \rangle \oplus \langle -1 \rangle \oplus \langle -2 \rangle \oplus \langle -5 \rangle$
-with $p = e_0$, a plain run stopped after searching the heights up to 21, while its walls required
-the heights up to 69; the certified run confirmed the same 13 walls.
+with $p = e_0$, a plain search (`by_divisor=False`) without `certify` stopped after searching the
+heights up to 21, while its walls required the heights up to 69; the certified run confirmed the
+same 13 walls. By divisor, the certified run searched the streams of
+$k = 1, 2, 3, 5, 6, 10, 15, 30$ up to the heights $12, 17, 22, 29, 31, 49, 49, 69$ (required:
+$12, 17, 21, 28, 30, 40, 48, 69$), so the heights from 50 to 69 were searched only in $L_{30}$.
 
 **Termination.** There is no guarantee that the algorithm terminates: for a lattice that is not
 reflective, $C$ has infinitely many walls and the finite volume test never succeeds. The number of

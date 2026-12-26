@@ -21,7 +21,7 @@ Code references:
 | The chamber modulo its symmetries (§11) | `src/lattice/vinberg/quotient.py` (`quotient_chamber`, `QuotientTracer`, `verify_quotient`) |
 | Pictures of Coxeter diagrams | `src/lattice/draw/diagram.py` (`CoxeterDiagram`, `draw_Coxeter_diagram`) |
 | Conway's river of a binary lattice | `src/lattice/binary.py` (`BinLattice`) |
-| Root system at a point (height 0 of a search), used for the start vertex | `src/lattice/vinberg/certify.py` (`roots_by_height`) |
+| Root system at a point, used for the start vertex | `src/lattice/vinberg/walls.py` (`point_roots`) |
 | Independent certificate of a list of walls (reference) | `src/lattice/vinberg/certify.py` (`certify_polytope`) |
 
 ## 1. Conventions
@@ -135,6 +135,21 @@ $(r, a) = A$ and $(r, b) = B$ by construction.
 through $b$ with the smallest $(r, a) > 0$ are returned instead: they have $B = 0$ and
 $(x, x) = A^2 q \leq 2 \exp(L) (c^2 - p q)$, and $A$ is scanned upwards until roots are found.
 
+**Divisor by divisor** (`_crossing_roots`). Listing all the vectors with $-(r, r) \leq 2 \exp(L)$ and testing
+them afterwards costs about $(2 \exp(L))^{(n-2)/2}$ vectors for each pair $(A, B)$, almost none of them roots, so
+the search above is not run for $L$ as it stands. A root $r$ has $(r, L) = k\mathbb{Z}$ for a divisor $k$ of
+$\exp(L)$, and then $-(r, r) \in \{k, 2k\}$ and $r \in L_k = \{x \in L : (x, L) \subset k\mathbb{Z}\}$ (§5, the
+start vertex). For each $k$ the search above runs with $L$ replaced by $L_k$ (`_PlaneSearch`): $\Lambda$ becomes
+the image $\Lambda_k$ of $L_k$, with lifts in $L_k$; the region is $0 < (x, x) \leq 2k (c^2 - p q)$; $z$ runs
+over $L_k \cap N$ with $k + (r_\Pi, r_\Pi) \leq -(y_N + z, y_N + z) \leq 2k + (r_\Pi, r_\Pi)$; and a candidate
+is kept if it is primitive with $-(r, r) \in \{k, 2k\}$ and $(r, L) = k\mathbb{Z}$ exactly, so each root is
+found for one $k$. The bases of the $L_k$ depend only on $L$ and are cached (`div_sublattice`). The roots through
+the end are scanned by increasing $A$ for all the $k$ together, since for a given $k$ there may be none.
+The search without the divisors remains as `_crossing_vectors` (it serves `edge_crossing_vectors`, where the
+vectors are not roots, and as the reference in the tests). For $U \oplus A_2 \oplus A_3 \oplus A_4$ (rank 11,
+$\exp = 60$) an edge task used more than a gigabyte per second without the divisors; with them the first 1000
+walls are found in two seconds.
+
 **Cost.** The number of candidates $(A, B)$ grows like $\sqrt{c^2 - p q}$, i.e. with the hyperbolic length of
 the segment and with the size of the vectors $a, b$ (it is not invariant under scaling of the lattice
 vectors used as endpoints). This is why the descent (§5) uses short directions, and why the walk to an
@@ -164,13 +179,21 @@ with it is $(w, w) < 0$ and they would be rejected (the rejection is valid by [V
 In a class whose vector is primitive in $z^\perp / z$, all the lifts are roots, so no root test is needed.
 The accepted walls must span $z^\perp$; otherwise the chamber has infinite volume at $z$.
 
-**The start vertex** (`_descend`). From a base point $p$ (the base point chosen by `Vinberg` by default), with
-the walls $F$ at $p$ (the simple roots of $R_p$ for the chamber containing a chamber vector), follow a
+**The start vertex** (`_descend`). From a base point $p$ (by default the one `Vinberg` would choose,
+`algorithm.default_base`), with the walls $F$ at $p$ (the simple roots of $R_p$ for the chamber containing a chamber vector), follow a
 generic short direction in the face through $p$ (orthogonal to $p$ and $F$, a combination with small
 coefficients of an LLL-reduced basis) to the first mirror. The new point lies on a face of higher
 codimension; its walls are the simple roots of its root system for the chamber containing
 $K u' + y$ (`_local_walls`, the general form of the rule above). Repeat until a vertex (finite, or a cusp) is
 reached. A point with a root system of full rank, such as $e_0$ for $I_{1,n}$, is already a vertex.
+
+The root system $R_q$ of a point $q$ on the way is listed by `walls.point_roots`. A root $r$ with
+$(r, r) = -b$ has $(r, L) = k\mathbb{Z}$ with $k = b$ or $k = b/2$, and $k$ divides $\exp(L)$, so $r$ lies in
+$L_k = \{x \in L : (x, L) \subset k\mathbb{Z}\} = L \cap k L^\vee$. For each divisor $k$ of $\exp(L)$ the
+vectors of norm between $k$ and $2k$ of the negative definite lattice $L_k \cap q^\perp$ are enumerated. Listing
+instead all the vectors of $q^\perp$ of norm at most $2\exp(L)$ (the height 0 of a root search) costs about
+$(2\exp(L))^{(n-1)/2}$ vectors: for $U \oplus A_2 \oplus A_3 \oplus A_4$ (rank 11, $\exp = 60$) and $q = e + f$,
+about $6 \cdot 10^9$ vectors against 52.
 
 ## 6. The traversal and parallelism (`ChamberTracer.run`)
 
@@ -217,10 +240,53 @@ The depth-first order follows one long path and reaches the walls on the far sid
 breadth-first order exhausts the shells around the start, which grow by a factor of about $n$ per step; the random
 order grows an irregular region in all directions and touches the distant facets early.
 
-With `threads > 1` the tasks run in a `ProcessPoolExecutor` (at most $4 \times$ `threads` tasks in flight);
+With `threads > 1` the tasks run in worker processes (at most $4 \times$ `threads` tasks in flight);
 with `threads = 1` the same loop runs them in the main process. The order in which the tasks complete does
 not change the result: the known walls given to an edge task only predict its end, which its own search
 certifies.
+
+**The worker pool (`_WorkerPool`).** Every worker has its own pipe to the main process, and no queue or lock is
+shared between the workers, so the pool can be killed at any moment; this is what makes the limits below act at
+once. (With a `ProcessPoolExecutor`, a stop had to wait for the edges in progress: 3 s of the 6 s needed to find
+3000 walls of $U \oplus 7 A_2$. Its workers cannot be killed instead: a worker killed while it writes a result
+larger than the buffer of the pipe, e.g. the 12288 edges of a cusp of this lattice, leaves a partial message in
+the queue shared by all the workers, and the executor waits for the rest forever; this happened in 19 runs of
+40.) A worker holds at most two tasks: one is sent to a free worker whatever its size, and a second one behind
+it only if it is at most 16 KB, so that the main process never blocks in a send while the worker waits to send a
+large result. The results are received in the main loop. The complete runs are as fast or faster than with the
+executor ($I_{1,19}$: 33 s against 38 s with 24 threads).
+
+**The known walls sent with an edge (`_Predictors`).** Sending all the known walls with every edge costs a time
+proportional to their number per edge (pickling, the 64-bit check, the conversion in C++): with 3000 walls,
+about 5 ms of the 6.5 ms of an edge of $U \oplus 7 A_2$. Moreover the C++ path is lost for all the edges as soon as
+one wall does not fit in 64 bits, which happens in the chambers of lattices which are not reflective. With more
+than `task_walls` walls (default 256) only the walls of the start vertex are sent, and the walls which share a
+known vertex with every wall of the edge. On samples of up to 300 edges of six lattices with 300 to 3000 walls
+the edges ended at the same points (as they must) and took 1.0 to 3.3 ms instead of 2.9 to 7.4 ms.
+
+**Limits.** `max_walls`, `max_vertices` and `max_seconds` stop the traversal of a lattice which is not reflective
+(or whose chamber is too large): the result is then partial, with `"complete": False` and the reason under
+`"stopped"` (`"max_walls"`, `"max_vertices"`, `"max_seconds"`, `"callback"`, or `"search_budget"`, see below). They
+are checked after every result and when the time is over, and the workers are killed without waiting for their
+edges, so a run with `max_seconds=60` of $U \oplus E_6 \oplus E_7$ ends after 60.0 s. The wall limit can be
+exceeded by the walls of one vertex (a cusp can bring many). With `threads = 1` an edge in progress is not
+interrupted, and the descent to the start vertex is not interrupted in either case.
+
+**Memory.** The registries are compact, and the Gram matrix of the walls (`ChamberTracer.diagram`) is only built
+when it is used: it has $k^2$ entries for $k$ walls (5 GB for 11726 walls of $U \oplus 7 A_2$), and the
+traversal does not need it. The edges at a cusp are kept as the components of its diagram (`_CuspEdges`), not as
+one mask of walls per edge: a cusp of $U \oplus 7 A_2$ with 27 walls has 12288 edges, and their masks took 19 GB
+after 37508 walls. With both changes, 170 s of this traversal (which does not end: 53780 walls by then) take
+0.9 GB in the main process and 0.07 GB in each worker, and 150 s of $U \oplus 15 A_1$ (17370 walls, 467758
+vertices) take 0.5 GB. With `symmetry=True` the symmetries are only computed up to `symmetry_max_walls`
+walls (default 1000; for 3000 walls they take 25 s and 3 GB, for 12440 walls more than 25 GB). The root searches
+list few vectors besides the roots since they run divisor by divisor (§4), and as a safety net each of them raises
+`SearchBudgetExceeded` beyond `enumeration.root_search_budget()` vectors ($10^6$ by default,
+`set_root_search_budget`); in an edge or a cusp task this stops the traversal with `"stopped": "search_budget"`.
+None of this bounds the memory of a process strictly: a lattice which may not be reflective should also be run
+in a process with a memory limit (a cgroup; `RLIMIT_AS` is per process, and does not cover the workers
+together): `experiments/run_capped.sh -m 45G -t 3600 COMMAND` runs a command in such a group, kills what is left
+of it at the end, and reports the peak memory and whether the cap was hit.
 
 **Consistency checks.** At the end, every edge at every vertex has been marked (traced from it, or ending at
 it), and the XOR of 64-bit hashes of the wall sets of the edges at all the vertices is 0, i.e. (up to hash
@@ -235,7 +301,6 @@ would leave an elliptic component, with the same rank).
 recorded in `cpp_errors` (also counted in the result). If a task fails anyway, its input (the Gram matrix and the
 arguments of `_task_edge` or `_task_cusp`) is saved to a JSON file named in the error, so that it can be rerun
 alone.
-`max_vertices` stops the traversal of a lattice which is not reflective (or whose chamber is too large).
 
 ## 7. The C++ core (`edge_cpp`)
 
@@ -247,7 +312,10 @@ The work on an edge is done in C++ when possible; the Python implementation rema
   by LLL; $\Lambda$ and the lifts come from a 2-dimensional HNF; the promotion searches use `FPSearch`
   (`fp_search.hpp`) with the center computed from the Cholesky factor of the complement, refined iteratively
   (the lift is shifted by the nearest lattice vector and the center recomputed from its exact products, so a large
-  lift does not make it inaccurate); the root test is exact.
+  lift does not make it inaccurate); the root test is exact. The search runs divisor by divisor (§4): the
+  bases of the $L_k$ are computed once for a lattice and kept (one congruence $(x, e_j) \equiv 0 \bmod k$ at a
+  time, reduced after each for the euclidean form, as $L_k \supset k\mathbb{Z}^{n+1}$), and the complement of
+  the plane is computed inside each $L_k$. `by_divisor=False` runs the search without the divisors (for the tests).
 - `trace_edge(A, exp, a, u, walls, edge_walls)`: cases 1 and 2 of §3 and the new wall of §5. It returns
   `(0, end, wall)` for a finite end, `(1, cusp, None)` for a rational ideal end, and `(2, None, None)` for an
   irrational one, for which Python walks along the river (its segments are searched by `crossing_roots`). The new
@@ -315,7 +383,8 @@ for irrational ends (Allcock's 360.6: 34 s before, 0.2 s after); and the C++ cor
   is closed under adjacency, hence the whole 1-skeleton: the walls of $C$ are the $H$-orbits of the walls at the
   representatives, and the numbers of vertices, cusps and edges follow by orbit-stabilizer. Nothing is assumed
   about $G$ (if the known walls are not all the walls, a new wall appears at some vertex: it is added, $G$ is
-  recomputed, and the traversal restarts). The orbits are identified by enumerating $G$ (`GroupAction`, vectorized;
+  recomputed, and the traversal restarts; for a lattice which is not reflective this never ends, and
+  `max_walls`, `max_restarts` or `max_representatives` raise `LimitReached`, with the walls known so far). The orbits are identified by enumerating $G$ (`GroupAction`, vectorized;
   up to a few million elements times walls): the key of a set of walls is the smallest 64-bit hash of its images,
   ties broken by the images themselves, so the key is exact. For larger groups (`method="nauty"`, chosen
   automatically; Borcherds' 960 walls, $|G| = 20643840$), by canonical labeling: on a graph of the walls whose

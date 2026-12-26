@@ -96,8 +96,91 @@ def test_certified_run(diag):
     walls = Vinberg(L, base=base).run(iterations=200)
     V = Vinberg(L, base=base)
     certified = V.run(iterations=200, certify=True)
-    assert V.certified and V.VS.searched_height() >= V.required_height() > 0
+    assert V.certified and V.search_complete() and V.required_height() > 0
     assert {tuple(map(int, w)) for w in certified} == {tuple(map(int, w)) for w in walls}
+    # The plain search (all the vectors with -(v, v) <= 2 exp) certifies the same walls, and has to go higher
+    P = Vinberg(L, base=base, by_divisor=False)
+    plain = P.run(iterations=2000, certify=True)
+    assert P.certified and P.VS.searched_height() >= P.required_height()
+    assert {tuple(map(int, w)) for w in plain} == {tuple(map(int, w)) for w in walls}
+    assert V.VS.searched_height() <= P.VS.searched_height()
+
+
+DIVISOR_CASES = [([3, -1, -2, -5], [2, 1, 1, 0]), ([1, -1, -1, -6], [1, 0, 0, 0]), ([1, -2, -3], [3, 1, 1]),
+                 ([1, -1, -2], [1, 0, 0]), ([1, -4, -6], [3, 1, 0]), ([2, -3, -12], [2, 1, 0]),
+                 ([1, -2, -3, -5], [1, 0, 0, 0]), ([7, -1, -1, -1], [1, 1, 0, 0]), ([1, -12], [4, 1])]
+
+
+@pytest.mark.parametrize("diag, base", DIVISOR_CASES)
+def test_divisor_sublattices(diag, base):
+    from lattice.vinberg.algorithm import divisor_sublattices
+    from lattice.vinberg.edges import divisors
+    M, beta = search_setup(Lattice(len(diag), imat_diag(diag)), base)
+    subs = divisor_sublattices(M, beta)
+    assert [k for k, _, _ in subs] == divisors(M.exp)
+    for k, T, b in subs:
+        T = imat(T)
+        # A basis of {x : (x, M) in k Z}: inside it, of the right index
+        assert all(int(x) % k == 0 for x in (T @ M.A).flat)
+        assert Lattice.index(T) == math.prod(k // math.gcd(k, d) for d in M.dgroup)
+        # The rows 1, ... are orthogonal to the base point, and b is the base point up to a positive factor
+        assert T[0][0] > 0 and all(row[0] == 0 for row in T[1:])
+        v = imat(b) @ T
+        assert all(int(v[i]) * beta[0] == int(v[0]) * beta[i] for i in range(M.rank)) and int(v[0]) * beta[0] > 0
+
+
+@pytest.mark.parametrize("diag, base", DIVISOR_CASES)
+@pytest.mark.parametrize("threads", [1, 3])
+def test_cpp_search_by_divisor(diag, base, threads):
+    """In vec mode, the search by divisor lists the same roots up to a given height as the plain search."""
+    from lattice import vsearch_cpp
+    from lattice.vinberg.algorithm import divisor_sublattices
+    M, beta = search_setup(Lattice(len(diag), imat_diag(diag)), base)
+    height = 9
+
+    def roots(sublattices):
+        VS = vsearch_cpp.VSearchCpp(M.A.tolist(), beta, [0] * M.rank, 2 * M.exp + 0.5, threads, False, True,
+                                    sublattices)
+        assert VS.searched_height() == -1
+        found = []
+        while VS.searched_height() < height:
+            VS.run(10 ** 9, 10 ** 4)
+            found += [tuple(v) for v in VS.get_vecs() if v[0] <= height]
+        assert len(found) == len(set(found))
+        return set(found)
+
+    by_divisor = roots(divisor_sublattices(M, beta))
+    assert by_divisor == roots([]) and len(by_divisor) > 0
+    assert by_divisor == set().union(*[brute_roots(M, beta, h) for h in range(height + 1)])
+
+
+@pytest.mark.parametrize("gram, base", [([[1, 0, 0], [0, -3, 1], [0, 1, -3]], None),
+                                        ([[516, -36, -72], [-36, 2, 5], [-72, 5, 10]], None),
+                                        (imat_diag([1, -1, -2, -3]).tolist(), [1, 0, 0, 0]),
+                                        (imat_diag([3, -1, -2, -6]).tolist(), [1, 0, 0, 0]),
+                                        ((U_lat() + A_lat(2)(-1) + A_lat(1)(-1)).A.tolist(), [1, 1, 0, 0, 0]),
+                                        ((U_lat(2) + A_lat(3)(-1)).A.tolist(), [1, 1, 0, 0, 0])])
+def test_walls_by_divisor(gram, base):
+    """Vinberg's algorithm finds the same walls with the search by divisor and with the plain search."""
+    L = Lattice(len(gram), gram)
+    V = Vinberg(L, base=base)
+    P = Vinberg(L, base=base, by_divisor=False)
+    assert len(V.sublattices) > 1 and P.sublattices == []
+    assert {tuple(map(int, w)) for w in V.base_walls} == {tuple(map(int, w)) for w in P.base_walls}
+    walls, plain = V.run(iterations=2000, certify=True), P.run(iterations=2000, certify=True)
+    assert V.certified and P.certified
+    assert {tuple(map(int, w)) for w in walls} == {tuple(map(int, w)) for w in plain}
+
+
+def test_large_exponent_base_walls():
+    """exp(L) = 60 in rank 11: the plain search at height 0 would list about 6 * 10^9 vectors."""
+    L = U_lat() + A_lat(2)(-1) + A_lat(3)(-1) + A_lat(4)(-1)
+    V = Vinberg(L, base=[1, 1] + [0] * 9)
+    assert len(V.base_walls) == 10 and all(L.is_root(w) and L.product(w, V.base) == 0 for w in V.base_walls)
+    # Simple roots of the root system at the base point (52 roots, see test_walls.py)
+    from lattice.vinberg.walls import point_roots
+    assert {tuple(map(int, w)) for w in V.base_walls} <= {tuple(map(int, r)) for r in point_roots(L, V.base)}
+    assert all(L.product(v, w) >= 0 for v in V.base_walls for w in V.base_walls if v is not w)
 
 
 def test_base_point_from_complement_is_oriented():
@@ -179,6 +262,15 @@ def test_base_point_candidates():
         keys.append(key)
     assert keys == sorted(keys) and len(candidates) == 20
     assert np.array_equal(V.base, candidates[0][1])
+
+
+def test_default_base():
+    """default_base gives the base point of Vinberg(L) without setting up the search."""
+    from lattice.vinberg.algorithm import default_base, list_bases
+    for L in [Lattice(3, [[-516, 36, 72], [36, -2, -5], [72, -5, -10]])(-1), I_lat(1, 4), U_lat() + A_lat(2)(-1)]:
+        V = Vinberg(L)
+        assert np.array_equal(default_base(L), V.base)
+        assert [c[0] for c in V.list_bases(10)] == [c[0] for c in list_bases(L, 10)]
 
 
 @pytest.mark.parametrize("base", [[0, 1, 0, 0], [1, 1, 0, 0], [0, 0, 0, 0]])

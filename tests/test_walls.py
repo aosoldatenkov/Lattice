@@ -9,14 +9,78 @@ import flint as fl
 import pytest
 from lattice._matrix import imat, imat_diag, flz2imat
 from lattice.lattice import Lattice
-from lattice.catalogue import A_lat, U_lat, I_lat
+from lattice.catalogue import A_lat, D_lat, E_lat, U_lat, I_lat
 from lattice.roots import Coxeter_graph, simple_roots
 from lattice.vinberg import Vinberg
-from lattice.vinberg.walls import cusp_walls, geodesic_walls, RunTest
+from lattice.vinberg.certify import roots_by_height
+from lattice.vinberg.walls import cusp_walls, geodesic_walls, point_roots, RunTest
 
 
 def oriented(L, roots, base):
     return {tuple(int(x) for x in (r if L.product(r, base) > 0 else -r)) for r in roots if L.product(r, base) != 0}
+
+
+def diag_lat(*d):
+    return Lattice(len(d), [[d[i] if i == j else 0 for j in range(len(d))] for i in range(len(d))])
+
+
+POINT_CASES = [
+    (I_lat(1, 1), [1, 0]),
+    (U_lat(), [1, 1]),
+    (I_lat(1, 3), [1, 0, 0, 0]),
+    (I_lat(1, 3), [3, 1, 1, 0]),
+    # 2 e_1 has (r, L) = 2 Z and (r, r) = -4, but is not primitive
+    (diag_lat(1, -1, -2), [1, 0, 0]),
+    (diag_lat(1, -1, -2), [2, 0, 1]),
+    (diag_lat(1, -1, -2, -3, -5), [1, 0, 0, 0, 0]),
+    (diag_lat(1, -1, -2, -3, -5), [3, 1, 1, 0, 0]),
+    (diag_lat(3, -1, -1, -2, -6), [1, 0, 0, 0, 0]),
+    (diag_lat(7, -1, -1, -1), [1, 1, 0, 0]),
+    (U_lat(4) + Lattice(1, [[-2]]), [1, 1, 0]),
+    (U_lat(2) + Lattice(1, [[-2]]) + Lattice(1, [[-6]]), [1, 1, 0, 0]),
+    (U_lat(3) + A_lat(2)(-1), [1, 1, 0, 0]),
+    (U_lat() + A_lat(2)(-1) + A_lat(3)(-1), [1, 1, 0, 0, 0, 0, 0]),
+    (U_lat() + A_lat(2)(-1) + A_lat(3)(-1), [2, 3, 0, 0, 0, 0, 0]),
+    (U_lat() + D_lat(4)(-1) + A_lat(2)(-1), [1, 1, 0, 0, 0, 0, 0, 0]),
+    (U_lat() + E_lat(6)(-1) + A_lat(1)(-1), [1, 1, 0, 0, 0, 0, 0, 0, 0]),
+    (U_lat() + D_lat(5)(-1) + A_lat(1)(-1), [1, 2, 0, 0, 0, 0, 1, 0]),
+]
+
+
+@pytest.mark.parametrize("L, q", POINT_CASES)
+def test_point_roots(L, q):
+    """point_roots lists the same roots as the search at height 0 (all the vectors of norm at most 2 exp(L)
+    orthogonal to q, filtered), each once."""
+    found = [tuple(int(x) for x in r) for r in point_roots(L, q)]
+    assert len(found) == len(set(found))
+    assert all(L.is_root(list(r)) and L.product(list(r), q) == 0 for r in found)
+    assert set(found) == {tuple(int(x) for x in r) for r in roots_by_height(L, imat(q), 0)}
+
+
+@pytest.mark.parametrize("L, q", [c for c in POINT_CASES if c[0].rank <= 4])
+def test_point_roots_bruteforce(L, q):
+    box = range(-6, 7)
+    roots = {x for x in itertools.product(box, repeat=L.rank) if L.is_root(list(x)) and L.product(list(x), q) == 0}
+    found = {tuple(int(x) for x in r) for r in point_roots(L, q)}
+    assert roots <= found and all(L.is_root(list(r)) for r in found)
+
+
+def test_point_roots_large_exponent():
+    """exp(L) = 60 in rank 11: the search at height 0 would list about 6 * 10^9 vectors of norm at most 120."""
+    L = U_lat() + A_lat(2)(-1) + A_lat(3)(-1) + A_lat(4)(-1)
+    q = [1, 1] + [0] * 9
+    roots = point_roots(L, q)
+    norms = sorted(-L.square(r) for r in roots)
+    # The roots of A_2 + A_3 + A_4 and +-(e - f), and 12 more of the norms 6, 8, 10 (not in the brute-force range)
+    assert norms.count(2) == 6 + 12 + 20 + 2 and len(roots) == 52
+    assert all(L.is_root(r) and L.product(r, q) == 0 for r in roots)
+
+
+def test_point_roots_rejects():
+    with pytest.raises(ValueError):
+        point_roots(I_lat(1, 2), [1, 1, 0])
+    with pytest.raises(ValueError):
+        point_roots(I_lat(1, 2), [0, 1, 0])
 
 
 CUSP_CASES = [

@@ -1,8 +1,44 @@
 from itertools import product
+import importlib
 import math
 from collections import defaultdict
 from typing import Any, List, Optional, Iterator
 import numpy as np
+
+class SearchBudgetExceeded(RuntimeError):
+    """A search listed more vectors than its budget: FPSearch.search_all(max_vectors), or a root search
+    (see root_search_budget)."""
+
+
+_ROOT_SEARCH_BUDGET = 10 ** 6
+
+
+def root_search_budget() -> Optional[int]:
+    """The largest number of vectors that a single root search may list (the roots at a point or through a cusp,
+    the roots or the vectors of given norms crossing a segment, one coset at a time, and the roots of height 0 of
+    Vinberg's algorithm), or None; beyond it the search raises SearchBudgetExceeded. The searches by divisor list few vectors besides the roots, so the default of
+    10^6 is a safety net against running out of memory, not a tuning parameter."""
+    return _ROOT_SEARCH_BUDGET
+
+
+def set_root_search_budget(budget: Optional[int]):
+    """Sets root_search_budget(), in Python and in the C++ modules (None: no budget). In this process only: the
+    worker processes of a ChamberTracer or an OrbitTracer take the value at the start of run()."""
+    global _ROOT_SEARCH_BUDGET
+    if budget is not None and budget < 0:
+        raise ValueError("The budget should be non-negative, or None")
+    _ROOT_SEARCH_BUDGET = budget
+    for name in ("lattice.fp_search_cpp", "lattice.edge_cpp", "lattice.vsearch_cpp"):
+        try:
+            importlib.import_module(name).set_search_budget(-1 if budget is None else budget)
+        except ImportError:  # the extension is not built
+            pass
+
+
+def _budget_arg() -> int:
+    """root_search_budget() as the argument max_vectors of FPSearch.search_all."""
+    return -1 if _ROOT_SEARCH_BUDGET is None else _ROOT_SEARCH_BUDGET
+
 
 def int_seq(dim: int, signs: Optional[List[int]] = None, nonzero: bool = False, length: int = -1) -> Iterator[List[int]]:
     """Lists all integer sequences of length dim, with given restrictions on signs"""
@@ -198,8 +234,15 @@ class FPSearchPy:
                 break
         return vecs
 
-    def search_all(self):
-        return [v.copy() for v in self._iter]
+    def search_all(self, max_vectors: int = -1):
+        """All the remaining vectors. With max_vectors >= 0, raises SearchBudgetExceeded as soon as more than
+        max_vectors of them are found."""
+        vecs = []
+        for v in self._iter:
+            vecs.append(v.copy())
+            if 0 <= max_vectors < len(vecs):
+                raise SearchBudgetExceeded(f"more than {max_vectors} vectors in a search")
+        return vecs
 
     def exhausted(self):
         return self.k == self.rank

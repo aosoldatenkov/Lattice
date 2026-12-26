@@ -53,18 +53,24 @@ class WallDiagram:
 
     def add(self, walls: Sequence) -> List[int]:
         """Adds walls (the known ones are skipped); returns their indices."""
-        idx = []
+        idx, new = [], []
         for w in walls:
             key = tuple(int(x) for x in w)
             if key not in self.index:
-                wa = self._A @ np.array(key, dtype=object)
-                row = [int(x) for x in np.array(self.walls, dtype=object).reshape(-1, self.n) @ wa] if self.walls else []
-                for i, x in enumerate(row):
-                    self.gram[i].append(x)
-                self.gram.append(row + [int(np.dot(np.array(key, dtype=object), wa))])
-                self.index[key] = len(self.walls)
-                self.walls.append(key)
+                self.index[key] = len(self.walls) + len(new)
+                new.append(key)
             idx.append(self.index[key])
+        if new:
+            # The products of the new walls with all the walls, in one step
+            N = np.array(new, dtype=object).reshape(-1, self.n)
+            NA = N @ self._A
+            old = np.array(self.walls, dtype=object).reshape(-1, self.n) @ NA.T
+            own = N @ NA.T
+            for i, row in enumerate(self.gram):
+                row.extend(int(x) for x in old[i])
+            for j in range(len(new)):
+                self.gram.append([int(x) for x in old[:, j]] + [int(x) for x in own[j]])
+            self.walls.extend(new)
         return idx
 
     def norms(self) -> List[int]:

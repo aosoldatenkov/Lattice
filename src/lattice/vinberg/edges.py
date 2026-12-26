@@ -19,6 +19,11 @@ r = y + z with z in L cap N, and (r, r) = (r_Pi, r_Pi) + (y_N + z, y_N + z), whe
 y to N. So z runs over a Fincke-Pohst search in L cap N centered at -y_N, with
 -(y_N + z, y_N + z) <= 2 exp + (r_Pi, r_Pi); the candidates are then checked with Lattice.is_root.
 
+The search for roots is not run for L as it stands, but for each divisor k of exp(L) in the sublattice
+L_k = {x in L : (x, L) in k Z}, which contains the roots r with (r, L) = k Z, and with k <= -(r, r) <= 2k
+(_crossing_roots): the vectors of L with -(r, r) <= 2 exp(L) for a given (A, B) are about
+(2 exp(L))^((n - 2) / 2) in number, and almost none of them is a root.
+
 To find roots crossing an edge from a vertex a towards a vector b outside the light cone (e.g. during the
 search for walls), pass a point of the edge in the light cone instead of b, such as k a + b for k large
 enough that (k a + b, k a + b) >= 0: the result consists of the roots crossing the edge between a and it.
@@ -42,12 +47,13 @@ of all the squares in the slab, so its cost grows fast with the length: longer s
 from __future__ import annotations
 import math
 from fractions import Fraction
+from functools import lru_cache
 from typing import List, Sequence, Tuple
 import numpy as np
 import flint as fl
-from lattice._matrix import IMat, imat, imat_zero, imat2flz, flz2imat, nrows
+from lattice._matrix import IMat, imat, imat_zero, imat_diag, imat2flz, flz2imat, nrows
 from lattice.lattice import Lattice
-from lattice.enumeration import FPSearch
+from lattice.enumeration import FPSearch, _budget_arg
 try:
     from lattice import edge_cpp
 except ImportError:  # the C++ extension is not built
@@ -104,7 +110,7 @@ def edge_crossing_roots(L: Lattice, a: IMat, b: IMat, include_end: bool = False,
         if found is not None:
             roots = [(imat(r), None if B == 0 else Fraction(A, -B)) for r, A, B in found]
             return sorted(roots, key=lambda x: (x[1] is None, x[1] or 0))
-    return _crossing_vectors(L, a, b, 2 * L.exp, 0, _root_mask, include_end, complement)
+    return _crossing_roots(L, a, b, include_end, complement)
 
 
 def norm_mask(L: Lattice, R: np.ndarray, norms: Sequence[int], primitive: bool = True) -> np.ndarray:
@@ -285,78 +291,192 @@ def _slab_vectors(L: Lattice, G: np.ndarray, x: IMat, y: IMat, norms: List[int],
     return sol[np.array(keep, dtype=bool)].astype(object) @ T
 
 
+def divisors(n: int) -> List[int]:
+    """The positive divisors of n > 0, in increasing order."""
+    result = [1]
+    for p, e in fl.fmpz(n).factor():
+        result = [d * int(p) ** i for d in result for i in range(e + 1)]
+    return sorted(result)
+
+
+@lru_cache(maxsize=64)
+def _div_sublattice(gram: tuple, k: int) -> IMat:
+    L = Lattice(len(gram), [list(row) for row in gram])
+    basis, _ = Lattice.fibre_product(L.A, k * imat_diag([1] * L.rank))
+    H = imat2flz(imat([[int(x) for x in row] for row in basis])).hnf()
+    return imat([[int(x) for x in row] for row in H.tolist()])
+
+
+def div_sublattice(L: Lattice, k: int) -> IMat:
+    """A basis (in Hermite normal form, cached) of L_k = {x in L : (x, L) in k Z} = L cap k L^vee: the roots r of
+    L with (r, L) = k Z lie in it, and have -(r, r) = k or 2k (see walls.point_roots)."""
+    if k == 1:
+        return imat_diag([1] * L.rank)
+    return _div_sublattice(tuple(tuple(int(x) for x in row) for row in L.A.tolist()), int(k))
+
+
+class _PlaneSearch:
+    """The search of the module docstring for the segment (a, b), in the sublattice S = L_div of L (see
+    div_sublattice; L itself for div = 1): the vectors r of S with min_norm <= -(r, r) <= max_norm and
+    mask(L, R) true (R the matrix of the candidates), by their products A = (r, a) and B = (r, b). Lambda is the
+    image of S, the lifts y are taken in S, and z runs over S cap N. complement is an LLL-reduced basis of
+    L cap N, or None."""
+
+    def __init__(self, L: Lattice, a: IMat, b: IMat, max_norm: int, min_norm: int, mask, complement: IMat,
+                 div: int = 1):
+        self.L, self.max_norm, self.min_norm, self.mask = L, max_norm, min_norm, mask
+        p, q, c = L.square(a), L.square(b), L.product(a, b)
+        if p < 0 or q < 0 or c <= 0:
+            raise ValueError("a and b must lie in the closed future light cone")
+        D = c * c - p * q  # -det of the Gram matrix of Pi, positive
+        if D <= 0:
+            raise ValueError("a and b must not be proportional")
+        self.p, self.q, self.c, self.D = p, q, c, D
+        n = L.rank
+        sub = div_sublattice(L, div) if div > 1 else None
+        # Lambda: the image of S under y -> ((y, a), (y, b)), with a basis in the form
+        # (B, A) = s (b1, a1) + t (0, a2) and lifts of the basis vectors to S
+        images = L.A_fl * imat2flz(imat([b.tolist(), a.tolist()])).transpose()  # rows ((e_i, b), (e_i, a))
+        if sub is not None:
+            images = imat2flz(sub) * images
+        H, T = images.hnf(transform=True)
+        b1, a1, a2 = int(H[0, 0]), int(H[0, 1]), int(H[1, 1])
+        g1, g2 = flz2imat(T)[0], flz2imat(T)[1]
+        if sub is not None:
+            g1, g2 = g1 @ sub, g2 @ sub
+        if b1 < 0:
+            b1, a1, g1 = -b1, -a1, -g1
+        if a2 < 0:
+            a2, g2 = -a2, -g2
+        self.b1, self.a1, self.a2, self.g1, self.g2 = b1, a1, a2, g1, g2
+        # The complement N cap S in an LLL-reduced basis (it is negative definite, so the reduction is exact),
+        # its Gram matrix and inverse (for the projections)
+        if complement is not None:
+            Nb = imat(complement).reshape(-1, n) if n > 2 else imat_zero(0, n)
+        else:
+            Nb = plane_complement(L, a, b)
+        if sub is not None and n > 2:
+            # The x with (x Nb, e_i) in div Z for all i
+            C, _ = Lattice.fibre_product(Nb @ L.A, div * imat_diag([1] * n))
+            Nb = lll_negative_definite(L, imat([[int(x) for x in row] for row in C]) @ Nb)
+        self.Nb = Nb
+        GN = L.batch_prod(Nb, Nb)
+        self.GN_inv = fl.fmpq_mat(imat2flz(GN)).inv() if n > 2 else None
+        self.Q = np.array(-GN, dtype=float) if n > 2 else None
+        self.bound = max_norm * D  # on (x, x) = A^2 q + 2 A |B| c + B^2 p
+        # The roots through b have B = 0, A = t a2 with t >= 1 and A^2 q <= bound
+        self.t_max = math.isqrt(self.bound // q) // a2 if q > 0 else 0
+
+    def _lifts(self, y: IMat, x2: int) -> List[IMat]:
+        return _promote(self.L, y, Fraction(-x2, self.D), self.Nb, self.GN_inv, self.Q, self.max_norm,
+                        self.min_norm, self.mask)
+
+    def crossing(self) -> List[Tuple[IMat, int, int]]:
+        """The vectors with A > 0 > B, as triples (r, A, B)."""
+        p, q, c, bound, b1, a1, a2 = self.p, self.q, self.c, self.bound, self.b1, self.a1, self.a2
+        result = []
+        s = -1
+        while True:
+            B = s * b1
+            absB = -B
+            # Even A = 1 violates the bound from here on (the left side increases with |B|)
+            if q + 2 * absB * c + absB * absB * p > bound:
+                break
+            # The A > 0 with A^2 q + 2 A |B| c <= bound - B^2 p, in the progression s a1 + a2 Z
+            rest = bound - absB * absB * p
+            if q > 0:
+                # A <= (-|B| c + sqrt(|B|^2 c^2 + q rest)) / q
+                A_max = (math.isqrt(absB * absB * c * c + q * rest) - absB * c) // q
+            else:
+                A_max = rest // (2 * absB * c)
+            if A_max >= 1:
+                t_min = _ceil_div(1 - s * a1, a2)
+                t_max = (A_max - s * a1) // a2
+                for t in range(t_min, t_max + 1):
+                    A = s * a1 + t * a2
+                    y = s * self.g1 + t * self.g2
+                    x2 = A * A * q + 2 * A * absB * c + absB * absB * p
+                    result.extend((r, A, B) for r in self._lifts(y, x2))
+            s -= 1
+        # The vectors found have (r, a) = A > 0 > (r, b) = B by construction (the lifts y + z with z in N keep
+        # the products), and distinct (A, B) or z give distinct vectors
+        return result
+
+    def end(self, t: int) -> List[IMat]:
+        """The vectors through b (B = 0) with A = t a2, 1 <= t <= t_max."""
+        A = t * self.a2
+        return self._lifts(t * self.g2, A * A * self.q)
+
+
+def plane_complement(L: Lattice, a: IMat, b: IMat) -> IMat:
+    """An LLL-reduced basis of L cap N, N the orthogonal complement of a and b."""
+    if L.rank == 2:
+        return imat_zero(0, 2)
+    Nb = L.complement([a, b])
+    if nrows(Nb) != L.rank - 2:
+        raise ValueError("Error constructing the orthogonal complement of the edge")
+    return lll_negative_definite(L, Nb)
+
+
 def _crossing_vectors(L: Lattice, a: IMat, b: IMat, max_norm: int, min_norm: int, mask, include_end: bool,
                       complement: IMat) -> List[Tuple[IMat, Fraction | None]]:
-    """The search of edge_crossing_roots and edge_crossing_vectors: the vectors r with
-    min_norm <= -(r, r) <= max_norm, (r, a) > 0 > (r, b) and mask(L, R) true (R the matrix of the candidates)."""
-    p, q, c = L.square(a), L.square(b), L.product(a, b)
-    if p < 0 or q < 0 or c <= 0:
-        raise ValueError("a and b must lie in the closed future light cone")
-    D = c * c - p * q  # -det of the Gram matrix of Pi, positive
-    if D <= 0:
-        raise ValueError("a and b must not be proportional")
-    n = L.rank
-    # Lambda: the image of L under y -> ((y, a), (y, b)), with a basis in the form (B, A) = s (b1, a1) + t (0, a2)
-    # and lifts of the basis vectors to L
-    images = L.A_fl * imat2flz(imat([b.tolist(), a.tolist()])).transpose()  # rows ((e_i, b), (e_i, a))
-    H, T = images.hnf(transform=True)
-    b1, a1, a2 = int(H[0, 0]), int(H[0, 1]), int(H[1, 1])
-    g1, g2 = flz2imat(T)[0], flz2imat(T)[1]
-    if b1 < 0:
-        b1, a1, g1 = -b1, -a1, -g1
-    if a2 < 0:
-        a2, g2 = -a2, -g2
-    if include_end and q <= 0:
+    """The search of edge_crossing_vectors: the vectors r with min_norm <= -(r, r) <= max_norm,
+    (r, a) > 0 > (r, b) and mask(L, R) true (R the matrix of the candidates), as pairs (r, t) sorted by t. With
+    max_norm = 2 exp(L), min_norm = 0 and mask = _root_mask these are the roots crossing the segment, found
+    without the divisibility of the roots (the reference for _crossing_roots); with include_end and no such
+    vector, the vectors through b with the smallest (r, a) > 0, as pairs (r, None)."""
+    if include_end and L.square(b) <= 0:
         raise ValueError("include_end requires a finite end b")
-    # The complement N cap L in an LLL-reduced basis (it is negative definite, so the reduction is exact),
-    # its Gram matrix and inverse (for the projections)
-    if complement is not None:
-        Nb = imat(complement).reshape(-1, n) if n > 2 else imat_zero(0, n)
-    else:
-        Nb = L.complement([a, b])
-        if nrows(Nb) != n - 2:
-            raise ValueError("Error constructing the orthogonal complement of the edge")
-        Nb = lll_negative_definite(L, Nb)
-    GN = L.batch_prod(Nb, Nb)
-    GN_inv = fl.fmpq_mat(imat2flz(GN)).inv() if n > 2 else None
-    Q = np.array(-GN, dtype=float) if n > 2 else None
-    bound = max_norm * D  # on (x, x) = A^2 q + 2 A |B| c + B^2 p
-    result = []
-    s = -1
-    while True:
-        B = s * b1
-        absB = -B
-        # Even A = 1 violates the bound from here on (the left side increases with |B|)
-        if q + 2 * absB * c + absB * absB * p > bound:
-            break
-        # The A > 0 with A^2 q + 2 A |B| c <= bound - B^2 p, in the progression s a1 + a2 Z
-        rest = bound - absB * absB * p
-        if q > 0:
-            # A <= (-|B| c + sqrt(|B|^2 c^2 + q rest)) / q
-            A_max = (math.isqrt(absB * absB * c * c + q * rest) - absB * c) // q
-        else:
-            A_max = rest // (2 * absB * c)
-        if A_max >= 1:
-            t_min = _ceil_div(1 - s * a1, a2)
-            t_max = (A_max - s * a1) // a2
-            for t in range(t_min, t_max + 1):
-                A = s * a1 + t * a2
-                y = s * g1 + t * g2
-                r_pi2 = Fraction(-(A * A * q + 2 * A * absB * c + absB * absB * p), D)
-                result.extend((r, A, B) for r in _promote(L, y, r_pi2, Nb, GN_inv, Q, max_norm, min_norm, mask))
-        s -= 1
-    # The roots found have (r, a) = A > 0 > (r, b) = B by construction (the lifts y + z with z in N keep the
-    # products), and distinct (A, B) or z give distinct roots
-    roots = sorted(((r, Fraction(A, -B)) for r, A, B in result), key=lambda x: x[1])
+    S = _PlaneSearch(L, a, b, max_norm, min_norm, mask, complement)
+    roots = sorted(((r, Fraction(A, -B)) for r, A, B in S.crossing()), key=lambda x: x[1])
     if include_end and not roots:
-        # No crossing: the roots through b (B = 0, A in a2 Z, A^2 q <= bound) with the smallest A
-        A_max = math.isqrt(bound // q)
-        for t in range(1, A_max // a2 + 1):
-            A = t * a2
-            found = _promote(L, t * g2, Fraction(-A * A * q, D), Nb, GN_inv, Q, max_norm, min_norm, mask)
+        for t in range(1, S.t_max + 1):
+            found = S.end(t)
             if found:
                 roots.extend((r, None) for r in found)
                 break
+    return roots
+
+
+def _div_root_mask(k: int):
+    """The mask of the roots r with (r, L) = k Z among the rows of R (then -(r, r) is k or 2k)."""
+    def mask(L, R):
+        RA = R @ np.array(L.A.tolist(), dtype=object)
+        norms = (RA * R).sum(axis=1)
+        out = np.zeros(len(R), dtype=bool)
+        for i in range(len(R)):
+            # -(r, r) in {k, 2k} divides 2 (r, L) = 2k Z; twice a root can pass these tests
+            out[i] = (-int(norms[i]) in (k, 2 * k) and math.gcd(*[int(x) for x in RA[i]]) == k
+                      and math.gcd(*[int(x) for x in R[i]]) == 1)
+        return out
+    return mask
+
+
+def _crossing_roots(L: Lattice, a: IMat, b: IMat, include_end: bool,
+                    complement: IMat) -> List[Tuple[IMat, Fraction | None]]:
+    """The search of edge_crossing_roots, divisor by divisor: a root r with (r, L) = k Z, k | exp(L), lies in
+    L_k = {x : (x, L) in k Z} and has -(r, r) = k or 2k, so for each k the search of the module docstring runs in
+    L_k with the bounds k <= -(r, r) <= 2k (_PlaneSearch): the pairs (A, B) lie in the image of L_k and satisfy
+    (x, x) <= 2k (c^2 - p q), and z runs over L_k cap N. Searching all the vectors of L with -(r, r) <= 2 exp(L)
+    instead (_crossing_vectors) lists about (2 exp(L))^((n - 2) / 2) vectors for each pair, most of them not roots.
+
+    With include_end and no crossing root, the roots through b with the smallest A = (r, a) > 0: the values of A
+    are scanned upwards for all the k together (for a given k there may be no root through b at all)."""
+    if include_end and L.square(b) <= 0:
+        raise ValueError("include_end requires a finite end b")
+    if complement is None:
+        complement = plane_complement(L, a, b)
+    searches = [_PlaneSearch(L, a, b, 2 * k, k, _div_root_mask(k), complement, div=k) for k in divisors(L.exp)]
+    roots = sorted(((r, Fraction(A, -B)) for S in searches for r, A, B in S.crossing()), key=lambda x: x[1])
+    if include_end and not roots:
+        nxt = {i: 1 for i, S in enumerate(searches) if S.t_max >= 1}
+        while nxt and not roots:
+            A = min(t * searches[i].a2 for i, t in nxt.items())
+            for i in [i for i, t in nxt.items() if t * searches[i].a2 == A]:
+                roots.extend((r, None) for r in searches[i].end(nxt[i]))
+                nxt[i] += 1
+                if nxt[i] > searches[i].t_max:
+                    del nxt[i]
     return roots
 
 
@@ -381,7 +501,7 @@ def _promote(L, y, r_pi2, Nb, GN_inv, Q, max_norm, min_norm=0, mask=None) -> Lis
     ubound = float(max_norm + r_pi2) + 0.5
     if ubound < 0:
         return []
-    ks = FPSearch(Q, np.array(center), max(float(min_norm + r_pi2), 0.0) - 0.5, ubound).search_all()
+    ks = FPSearch(Q, np.array(center), max(float(min_norm + r_pi2), 0.0) - 0.5, ubound).search_all(_budget_arg())
     if not ks:
         return []
     R = np.array([int(x) for x in y], dtype=object) + np.array(ks, dtype=object) @ np.array(Nb.tolist(), dtype=object)

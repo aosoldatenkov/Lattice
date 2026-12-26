@@ -7,11 +7,41 @@ import pytest
 from lattice._matrix import imat, imat_diag
 from lattice.lattice import Lattice
 from lattice.catalogue import A_lat, U_lat, I_lat
-from lattice.vinberg.edges import edge_crossing_roots, edge_crossing_vectors
+from lattice.vinberg.edges import (edge_crossing_roots, edge_crossing_vectors, divisors, div_sublattice,
+                                   _crossing_roots, _crossing_vectors, _root_mask)
 
 LATTICES = [I_lat(1, 2), I_lat(1, 3), U_lat(4) + Lattice(1, [[-2]]), Lattice(3, imat_diag([1, -3, -1])),
             U_lat(2) + Lattice(1, [[-1]]) + Lattice(1, [[-2]]), U_lat(3) + A_lat(2)(-1),
             Lattice(3, imat_diag([2, -1, -6]))]
+
+
+def diag_lat(*d):
+    return Lattice(len(d), imat_diag(list(d)))
+
+
+# Lattices whose exponent has several divisors, for the search divisor by divisor
+DIV_LATTICES = [diag_lat(1, -1, -2), diag_lat(1, -2, -3), diag_lat(1, -1, -2, -3), diag_lat(3, -1, -2, -6),
+                diag_lat(1, -2, -3, -5), diag_lat(7, -1, -1, -1), diag_lat(1, -4, -6), diag_lat(2, -3, -12),
+                U_lat(4) + Lattice(1, [[-2]]), U_lat(2) + Lattice(1, [[-2]]) + Lattice(1, [[-6]]),
+                U_lat(3) + A_lat(2)(-1), U_lat() + A_lat(2)(-1) + A_lat(1)(-1), U_lat() + A_lat(3)(-1),
+                U_lat(6) + A_lat(1)(-1), diag_lat(1, -2), diag_lat(3, -2), diag_lat(2, -3), U_lat(5),
+                Lattice(3, [[-516, 36, 72], [36, -2, -5], [72, -5, -10]])(-1),
+                U_lat() + A_lat(2)(-1) + A_lat(3)(-1), diag_lat(1, -1, -1, -2, -6, -3)]
+
+
+def random_segments(L, seed, count):
+    """Pairs of non-proportional vectors a, b of the closed future light cone with small coordinates."""
+    rng = random.Random(seed)
+    box = 3 if L.rank <= 4 else (2 if L.rank <= 5 else 1)
+    points = [imat(list(x)) for x in itertools.product(range(-box, box + 1), repeat=L.rank)
+              if any(x) and L.square(list(x)) >= 0]
+    segments = []
+    while len(segments) < count:
+        a, b = rng.sample(points, 2)
+        p, q, c = L.square(a), L.square(b), L.product(a, b)
+        if c > 0 and c * c > p * q:
+            segments.append((a, b))
+    return segments
 
 
 def box_roots(L, box):
@@ -113,3 +143,63 @@ def test_crossing_vectors_options():
     assert prim < every and every - prim == ones and ones
     with pytest.raises(ValueError):
         edge_crossing_vectors(L, a, b, [0, 2])
+
+
+def test_divisors():
+    assert divisors(1) == [1] and divisors(7) == [1, 7]
+    assert divisors(60) == [1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60]
+
+
+@pytest.mark.parametrize("index", [1, 4, 7, 9, 18])
+def test_div_sublattice(index):
+    """div_sublattice(L, k) is a basis of {x : (x, L) in k Z}: it lies there, with the right index."""
+    L = DIV_LATTICES[index]
+    box = 5 if L.rank == 3 else 3
+    for k in divisors(L.exp):
+        B = div_sublattice(L, k)
+        assert all(int(x) % k == 0 for x in (B @ L.A).flat)
+        inside = sum(1 for x in itertools.product(range(box), repeat=L.rank)
+                     if all(int(y) % k == 0 for y in (imat([list(x)]) @ L.A).flat))
+        # The points of a box with sides divisible by the index are equidistributed among the cosets
+        index_k = Lattice.index(B)
+        if all(box % d == 0 for d in [index_k]):
+            assert inside * index_k == box ** L.rank
+        assert index_k == math.prod(k // math.gcd(k, d) for d in L.dgroup)
+
+
+def compare_by_divisor(index):
+    """Compares _crossing_roots with _crossing_vectors on random segments; returns the number of the searches
+    answered by the roots through the end."""
+    L = DIV_LATTICES[index]
+    ends = 0
+    for a, b in random_segments(L, index, 20 if L.rank <= 4 else 6):
+        for include_end in ((False, True) if L.square(b) > 0 else (False,)):
+            old = {(tuple(int(x) for x in r), t)
+                   for r, t in _crossing_vectors(L, a, b, 2 * L.exp, 0, _root_mask, include_end, None)}
+            assert {(tuple(int(x) for x in r), t) for r, t in _crossing_roots(L, a, b, include_end, None)} == old
+            ends += any(t is None for _, t in old)
+    return ends
+
+
+@pytest.mark.parametrize("index", range(len(DIV_LATTICES)))
+def test_crossing_roots_by_divisor(index):
+    """The search divisor by divisor (_crossing_roots) finds the same roots as the search of all the vectors with
+    -(r, r) <= 2 exp(L) followed by the root test (_crossing_vectors), also for the roots through the end."""
+    compare_by_divisor(index)
+
+
+def test_crossing_roots_by_divisor_ends():
+    assert sum(compare_by_divisor(index) for index in range(6)) >= 10
+
+
+def test_crossing_roots_large_exponent():
+    """exp(L) = 60 in rank 11: the search of all the vectors with -(r, r) <= 120 is out of reach."""
+    L = U_lat() + A_lat(2)(-1) + A_lat(3)(-1) + A_lat(4)(-1)
+    a = imat([2, 1] + [0] * 9)
+    b = imat([1, 9, 2, 2, -1, 1, 0, 0, 1, 0, 0])
+    found = edge_crossing_roots(L, a, b, use_cpp=False)
+    assert all(L.is_root(r) and L.product(r, a) > 0 > L.product(r, b) for r, _ in found)
+    assert sorted(-L.square(r) for r, _ in found) == [2] * 12 + [4, 6, 6]
+    assert (-1, 1) + (0,) * 9 in {tuple(int(x) for x in r) for r, _ in found}
+    assert {tuple(int(x) for x in r) for r, _ in found} == {tuple(int(x) for x in r)
+                                                            for r, _ in edge_crossing_roots(L, a, b)}

@@ -94,6 +94,39 @@ def test_batches_cover_search_all():
     assert sorted(map(tuple, batches)) == sorted(map(tuple, fp_search_cpp.FPSearch(*args).search_all()))
 
 
+@pytest.mark.parametrize("cls", [fp_search_cpp.FPSearch, FPSearchPy])
+def test_vector_budget(cls):
+    """search_all(max_vectors) raises SearchBudgetExceeded when there are more vectors, and only then."""
+    from lattice.enumeration import SearchBudgetExceeded
+    args = (np.eye(3), np.zeros(3), -0.5, 4.5)   # the 33 vectors of Z^3 of norm at most 4
+    assert len(cls(*args).search_all()) == len(cls(*args).search_all(33)) == len(cls(*args).search_all(-1)) == 33
+    for budget in (0, 10, 32):
+        with pytest.raises(SearchBudgetExceeded, match=f"more than {budget} vectors"):
+            cls(*args).search_all(budget)
+    assert issubclass(SearchBudgetExceeded, RuntimeError)
+    # A large search stops at the budget, without listing the 10^7 vectors of the ball
+    with pytest.raises(SearchBudgetExceeded):
+        cls(np.eye(6), np.zeros(6), -0.5, 150.5).search_all(1000)
+
+
+def test_root_search_budget():
+    """set_root_search_budget sets the budget of the Python searches and of the C++ modules."""
+    from lattice import enumeration
+    old = enumeration.root_search_budget()
+    assert old == 10 ** 6
+    modules = [fp_search_cpp, pytest.importorskip("lattice.edge_cpp"), pytest.importorskip("lattice.vsearch_cpp")]
+    try:
+        enumeration.set_root_search_budget(123)
+        assert enumeration.root_search_budget() == 123 and all(m.search_budget() == 123 for m in modules)
+        enumeration.set_root_search_budget(None)
+        assert enumeration.root_search_budget() is None and all(m.search_budget() == -1 for m in modules)
+        with pytest.raises(ValueError):
+            enumeration.set_root_search_budget(-5)
+    finally:
+        enumeration.set_root_search_budget(old)
+    assert all(m.search_budget() == old for m in modules)
+
+
 def test_not_positive_definite():
     with pytest.raises(ValueError):
         fp_search_cpp.FPSearch(np.array([[1.0, 0.0], [0.0, -1.0]]), np.zeros(2), 0, 5)
